@@ -39,7 +39,11 @@ export default function AuthModal({
       onAuthSuccess(signedInUser);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to complete sign-in.';
-      if (msg.includes('popup-closed-by-user')) {
+      if (msg.includes('firebase-not-configured')) {
+        setErrorMsg(
+          'Firebase is not configured for this deployment yet. Add the VITE_FIREBASE_* environment variables in Vercel Project Settings and redeploy.'
+        );
+      } else if (msg.includes('popup-closed-by-user')) {
         setErrorMsg('Sign-in window was closed before completing.');
       } else if (msg.includes('popup-blocked')) {
         setErrorMsg('Browser blocked the sign-in popup. Please allow popups and try again.');

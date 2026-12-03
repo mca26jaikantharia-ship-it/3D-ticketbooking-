@@ -130,6 +130,11 @@ export default function App() {
 
   // Firebase Auth listener
   useEffect(() => {
+    if (!auth) {
+      setAuthReady(true);
+      setUser(null);
+      return;
+    }
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
       setUser(firebaseUser);
       setAuthReady(true);

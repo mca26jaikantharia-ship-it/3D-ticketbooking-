@@ -1,9 +1,10 @@
-import { initializeApp } from 'firebase/app';
+import { initializeApp, type FirebaseApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
   getAuth,
   signInWithPopup,
   signOut,
+  type Auth,
   type User,
 } from 'firebase/auth';
 import {
@@ -18,30 +19,58 @@ import {
   setDoc,
   updateDoc,
   where,
+  type Firestore,
   type Unsubscribe,
 } from 'firebase/firestore';
-import defaultFirebaseConfig from '../firebase-applet-config.json';
 import type { BookedTicket, StandTier } from './types/stadium';
 import { generateTicketQrDataUrl } from './utils/qrTicket';
 
+interface FirebaseAppletConfig {
+  apiKey?: string;
+  authDomain?: string;
+  projectId?: string;
+  storageBucket?: string;
+  messagingSenderId?: string;
+  appId?: string;
+  firestoreDatabaseId?: string;
+}
+
+// Optional local AI Studio config: resolved at build time if present, safely empty on Vercel if omitted
+const localConfigModules = import.meta.glob<{ default: FirebaseAppletConfig }>(
+  '../firebase-applet-config.json',
+  { eager: true }
+);
+const defaultFirebaseConfig: FirebaseAppletConfig =
+  Object.values(localConfigModules)[0]?.default ?? {};
+
 const env = import.meta.env;
 const firebaseConfig = {
-  apiKey: env.VITE_FIREBASE_API_KEY || defaultFirebaseConfig.apiKey,
-  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || defaultFirebaseConfig.authDomain,
-  projectId: env.VITE_FIREBASE_PROJECT_ID || defaultFirebaseConfig.projectId,
-  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || defaultFirebaseConfig.storageBucket,
+  apiKey: env.VITE_FIREBASE_API_KEY || defaultFirebaseConfig.apiKey || '',
+  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || defaultFirebaseConfig.authDomain || '',
+  projectId: env.VITE_FIREBASE_PROJECT_ID || defaultFirebaseConfig.projectId || '',
+  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || defaultFirebaseConfig.storageBucket || '',
   messagingSenderId:
-    env.VITE_FIREBASE_MESSAGING_SENDER_ID || defaultFirebaseConfig.messagingSenderId,
-  appId: env.VITE_FIREBASE_APP_ID || defaultFirebaseConfig.appId,
+    env.VITE_FIREBASE_MESSAGING_SENDER_ID || defaultFirebaseConfig.messagingSenderId || '',
+  appId: env.VITE_FIREBASE_APP_ID || defaultFirebaseConfig.appId || '',
 };
 const firestoreDatabaseId =
   env.VITE_FIREBASE_DATABASE_ID || defaultFirebaseConfig.firestoreDatabaseId || '(default)';
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firestoreDatabaseId);
-export const auth = getAuth(app);
+export const isFirebaseConfigured = Boolean(
+  firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.appId
+);
+
+let app: FirebaseApp | null = null;
+export let db: Firestore | null = null;
+export let auth: Auth | null = null;
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+if (isFirebaseConfigured) {
+  app = initializeApp(firebaseConfig);
+  db = getFirestore(app, firestoreDatabaseId);
+  auth = getAuth(app);
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -77,13 +106,13 @@ export function handleFirestoreError(
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: auth?.currentUser?.uid,
+      email: auth?.currentUser?.email,
+      emailVerified: auth?.currentUser?.emailVerified,
+      isAnonymous: auth?.currentUser?.isAnonymous,
+      tenantId: auth?.currentUser?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        auth?.currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -96,6 +125,7 @@ export function handleFirestoreError(
 }
 
 async function testConnection() {
+  if (!db) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -111,6 +141,7 @@ function clampStr(val: string, maxLen: number): string {
 }
 
 export async function syncUserProfile(user: User): Promise<void> {
+  if (!db) return;
   const userPath = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
   const displayName = clampStr(user.displayName || user.email?.split('@')[0] || 'Stadium Guest', 120);
@@ -142,16 +173,23 @@ export async function syncUserProfile(user: User): Promise<void> {
 }
 
 export async function signInWithGoogle(): Promise<User> {
+  if (!auth) {
+    throw new Error('firebase-not-configured');
+  }
   const result = await signInWithPopup(auth, googleProvider);
   await syncUserProfile(result.user);
   return result.user;
 }
 
 export async function signOutAccount(): Promise<void> {
+  if (!auth) return;
   await signOut(auth);
 }
 
 export async function saveBookingToFirestore(user: User, ticket: BookedTicket): Promise<void> {
+  if (!db) {
+    throw new Error('firebase-not-configured');
+  }
   const path = `bookings/${ticket.bookingId}`;
   const seats = ticket.seats.slice(0, 6);
   const entryPath = ticket.entryGate.pathNodes.slice(0, 10).map((n) => clampStr(n, 120));
@@ -195,6 +233,9 @@ export async function saveBookingToFirestore(user: User, ticket: BookedTicket): 
 }
 
 export async function cancelBookingInFirestore(bookingId: string): Promise<void> {
+  if (!db) {
+    throw new Error('firebase-not-configured');
+  }
   const path = `bookings/${bookingId}`;
   try {
     await updateDoc(doc(db, 'bookings', bookingId), {
@@ -211,6 +252,10 @@ export function subscribeUserBookings(
   onTickets: (tickets: BookedTicket[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
+  if (!db) {
+    onTickets([]);
+    return () => {};
+  }
   const path = 'bookings';
   const q = query(collection(db, path), where('userId', '==', userId));
 
