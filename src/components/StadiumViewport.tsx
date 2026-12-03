@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { STADIUM_STANDS, STAND_MAP } from '../data/stadiumData';
 import {
   buildNarendraModiStadium,
@@ -123,10 +127,10 @@ export default function StadiumViewport({
     const height = container.clientHeight || window.innerHeight;
 
     const scene = new THREE.Scene();
-    scene.fog = new THREE.FogExp2('#070d17', 0.00115);
+    scene.fog = new THREE.FogExp2('#070d17', 0.00072);
 
-    const camera = new THREE.PerspectiveCamera(48, width / height, 0.4, 1250);
-    camera.position.set(172, 108, 172);
+    const camera = new THREE.PerspectiveCamera(48, width / height, 0.4, 2200);
+    camera.position.set(178, 114, 178);
 
     const renderer = new THREE.WebGLRenderer({
       antialias: !isSoftwareGl,
@@ -136,12 +140,30 @@ export default function StadiumViewport({
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.16;
+    renderer.toneMappingExposure = 0.95;
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     // Enable clean touch gestures on mobile/tablet without native page scroll interference
     renderer.domElement.style.touchAction = 'none';
     container.appendChild(renderer.domElement);
+
+    // GPU-only whisper-subtle post-processing (high threshold eliminates harsh floodlight glare)
+    let composer: EffectComposer | null = null;
+    let bloomPass: UnrealBloomPass | null = null;
+    if (!isSoftwareGl) {
+      composer = new EffectComposer(renderer);
+      composer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      composer.setSize(width, height);
+      composer.addPass(new RenderPass(scene, camera));
+      bloomPass = new UnrealBloomPass(
+        new THREE.Vector2(Math.max(1, width / 2), Math.max(1, height / 2)),
+        0.09, // eye-comfortable subtle highlight bloom
+        0.22, // tight glow radius without haze
+        1.3 // strict threshold so roof, turf & seats never flash
+      );
+      composer.addPass(bloomPass);
+      composer.addPass(new OutputPass());
+    }
 
     const skyTextures: Record<LightingPreset, THREE.CanvasTexture> = {
       floodlights: createSkyDomeTexture('floodlights'),
@@ -155,35 +177,36 @@ export default function StadiumViewport({
     scene.environment = envRT.texture;
     pmremGenerator.dispose();
 
-    // Multi-point realistic broadcast stadium lighting rig
-    const hemiLight = new THREE.HemisphereLight(0xbfe0ff, 0x263520, 0.85);
+    // Balanced broadcast stadium lighting rig (crisp turf, players & seats without glare)
+    const hemiLight = new THREE.HemisphereLight(0xbfe0ff, 0x263520, 0.78);
     scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight(0xfffbeb, 2.15);
-    keyLight.position.set(85, 145, 75);
+    const keyLight = new THREE.DirectionalLight(0xfffbeb, 1.5);
+    keyLight.position.set(110, 155, 90);
     keyLight.castShadow = !isSoftwareGl;
-    keyLight.shadow.mapSize.width = 2048;
-    keyLight.shadow.mapSize.height = 2048;
+    const shadowRes = isSoftwareGl ? 1024 : 4096;
+    keyLight.shadow.mapSize.width = shadowRes;
+    keyLight.shadow.mapSize.height = shadowRes;
     keyLight.shadow.camera.near = 10;
-    keyLight.shadow.camera.far = 400;
-    const d = 152;
+    keyLight.shadow.camera.far = 750;
+    const d = 310;
     keyLight.shadow.camera.left = -d;
     keyLight.shadow.camera.right = d;
     keyLight.shadow.camera.top = d;
     keyLight.shadow.camera.bottom = -d;
-    keyLight.shadow.bias = -0.0005;
-    keyLight.shadow.normalBias = 0.03;
+    keyLight.shadow.bias = -0.00045;
+    keyLight.shadow.normalBias = 0.035;
     scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0x93c5fd, 0.92);
-    rimLight.position.set(-95, 82, -85);
+    const rimLight = new THREE.DirectionalLight(0x93c5fd, 0.64);
+    rimLight.position.set(-130, 88, -110);
     scene.add(rimLight);
 
-    const pitchGlowLight = new THREE.PointLight(0xf7fee7, 3.0, 260, 0.42);
-    pitchGlowLight.position.set(0, 58, 0);
+    const pitchGlowLight = new THREE.PointLight(0xf6f3e4, 0.98, 260, 0.55);
+    pitchGlowLight.position.set(0, 56, 0);
     scene.add(pitchGlowLight);
 
-    const warmBowlFill = new THREE.PointLight(0xfde68a, 1.3, 230, 0.58);
+    const warmBowlFill = new THREE.PointLight(0xfde68a, 0.45, 220, 0.65);
     warmBowlFill.position.set(0, 26, 0);
     scene.add(warmBowlFill);
 
@@ -204,10 +227,10 @@ export default function StadiumViewport({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.06;
-    controls.maxPolarAngle = Math.PI * 0.475;
-    controls.minPolarAngle = 0.14;
+    controls.maxPolarAngle = Math.PI * 0.478;
+    controls.minPolarAngle = 0.1;
     controls.minDistance = 22;
-    controls.maxDistance = 340;
+    controls.maxDistance = 460;
     controls.target.set(0, 8, 0);
 
     let isTransitioning = true;
@@ -222,69 +245,100 @@ export default function StadiumViewport({
     let hoveredSeatInstance: number | null = null;
     let hoveredStandId: string | null = null;
 
-    const targetCamPos = new THREE.Vector3(148, 118, 148);
+    const targetCamPos = new THREE.Vector3(162, 134, 166);
     const targetLookAt = new THREE.Vector3(0, 6, 0);
     let desiredFov = 48;
 
     const applyLighting = (preset: LightingPreset) => {
       scene.background = skyTextures[preset];
+      const { surroundings } = stadium;
 
       if (preset === 'daylight') {
-        scene.fog = new THREE.FogExp2('#bad6ee', 0.00075);
-        hemiLight.color.setHex(0xf0f9ff);
-        hemiLight.groundColor.setHex(0x3a4d2c);
-        hemiLight.intensity = 1.25;
-        keyLight.color.setHex(0xfffbeb);
-        keyLight.intensity = 2.65;
-        keyLight.position.set(115, 155, 60);
+        scene.fog = new THREE.FogExp2('#c3ddf2', 0.00046);
+        hemiLight.color.setHex(0xe8f5ff);
+        hemiLight.groundColor.setHex(0x4b473a);
+        hemiLight.intensity = 1.05;
+        keyLight.color.setHex(0xfff9e6);
+        keyLight.intensity = 1.85;
+        keyLight.position.set(170, 185, 85);
         rimLight.color.setHex(0xbfdbfe);
-        rimLight.intensity = 0.72;
-        pitchGlowLight.intensity = 0.35;
-        warmBowlFill.intensity = 0.35;
-        stadium.ledRingMat.emissiveIntensity = 0.35;
-        stadium.hospitalityMat.emissiveIntensity = 0.25;
-        stadium.roofCanopyMat.emissiveIntensity = 0.06;
+        rimLight.intensity = 0.52;
+        pitchGlowLight.intensity = 0.08;
+        warmBowlFill.intensity = 0.12;
+        stadium.ledRingMat.emissiveIntensity = 0.16;
+        stadium.hospitalityMat.emissiveIntensity = 0.16;
+        stadium.roofCanopyMat.emissive.setHex(0xcbd5e1);
+        stadium.roofCanopyMat.emissiveIntensity = 0.02;
         stadium.volumetricBeamsGroup.visible = false;
         stadium.nightMotes.visible = false;
-        renderer.toneMappingExposure = 1.1;
+        surroundings.streetLampMat.emissiveIntensity = 0.1;
+        surroundings.practiceLampMat.emissiveIntensity = 0.15;
+        surroundings.nightGlowMaterials.forEach((m) => {
+          m.emissiveIntensity = 0.06;
+        });
+        if (bloomPass) {
+          bloomPass.strength = 0.03;
+          bloomPass.threshold = 1.4;
+        }
+        renderer.toneMappingExposure = 0.94;
       } else if (preset === 'twilight') {
-        scene.fog = new THREE.FogExp2('#1d192b', 0.00105);
-        hemiLight.color.setHex(0xfdba74);
-        hemiLight.groundColor.setHex(0x28231e);
-        hemiLight.intensity = 0.92;
-        keyLight.color.setHex(0xfb923c);
-        keyLight.intensity = 2.2;
-        keyLight.position.set(-145, 48, 42);
-        rimLight.color.setHex(0x93c5fd);
-        rimLight.intensity = 0.95;
-        pitchGlowLight.intensity = 2.4;
-        warmBowlFill.intensity = 1.1;
-        stadium.ledRingMat.emissiveIntensity = 2.3;
-        stadium.hospitalityMat.emissiveIntensity = 0.85;
-        stadium.roofCanopyMat.emissive.setHex(0xfde68a);
-        stadium.roofCanopyMat.emissiveIntensity = 0.22;
-        stadium.volumetricBeamsGroup.visible = true;
-        stadium.nightMotes.visible = true;
-        renderer.toneMappingExposure = 1.15;
-      } else {
-        scene.fog = new THREE.FogExp2('#090f1b', 0.0011);
-        hemiLight.color.setHex(0xbfe0ff);
-        hemiLight.groundColor.setHex(0x1f2d1b);
+        // Golden-Hour Ahmedabad raking sunlight without blinding glare
+        scene.fog = new THREE.FogExp2('#241d2e', 0.00062);
+        hemiLight.color.setHex(0xfed7aa);
+        hemiLight.groundColor.setHex(0x302721);
         hemiLight.intensity = 0.82;
-        keyLight.color.setHex(0xf8fafc);
-        keyLight.intensity = 2.05;
-        keyLight.position.set(72, 140, 82);
-        rimLight.color.setHex(0x60a5fa);
-        rimLight.intensity = 0.95;
-        pitchGlowLight.intensity = 3.2;
-        warmBowlFill.intensity = 1.35;
-        stadium.ledRingMat.emissiveIntensity = 2.9;
-        stadium.hospitalityMat.emissiveIntensity = 0.95;
-        stadium.roofCanopyMat.emissive.setHex(0xe2e8f0);
-        stadium.roofCanopyMat.emissiveIntensity = 0.26;
-        stadium.volumetricBeamsGroup.visible = true;
+        keyLight.color.setHex(0xfba14b);
+        keyLight.intensity = 1.72;
+        keyLight.position.set(-220, 74, 65);
+        rimLight.color.setHex(0x93c5fd);
+        rimLight.intensity = 0.65;
+        pitchGlowLight.intensity = 0.65;
+        warmBowlFill.intensity = 0.36;
+        stadium.ledRingMat.emissiveIntensity = 0.72;
+        stadium.hospitalityMat.emissiveIntensity = 0.5;
+        stadium.roofCanopyMat.emissive.setHex(0xe5cfa0);
+        stadium.roofCanopyMat.emissiveIntensity = 0.06;
+        stadium.volumetricBeamsGroup.visible = false;
         stadium.nightMotes.visible = true;
-        renderer.toneMappingExposure = 1.18;
+        surroundings.streetLampMat.emissiveIntensity = 0.68;
+        surroundings.practiceLampMat.emissiveIntensity = 0.65;
+        surroundings.nightGlowMaterials.forEach((m) => {
+          m.emissiveIntensity = 0.28;
+        });
+        if (bloomPass) {
+          bloomPass.strength = 0.07;
+          bloomPass.threshold = 1.32;
+        }
+        renderer.toneMappingExposure = 0.95;
+      } else {
+        // Calm, natural night match lighting — crisp turf, seats & players with zero eye-hurting flash
+        scene.fog = new THREE.FogExp2('#080e1a', 0.00068);
+        hemiLight.color.setHex(0xbfe0ff);
+        hemiLight.groundColor.setHex(0x1f2b20);
+        hemiLight.intensity = 0.78;
+        keyLight.color.setHex(0xf8fafc);
+        keyLight.intensity = 1.48;
+        keyLight.position.set(95, 165, 95);
+        rimLight.color.setHex(0x60a5fa);
+        rimLight.intensity = 0.64;
+        pitchGlowLight.intensity = 0.98;
+        warmBowlFill.intensity = 0.45;
+        stadium.ledRingMat.emissiveIntensity = 0.92;
+        stadium.hospitalityMat.emissiveIntensity = 0.56;
+        stadium.roofCanopyMat.emissive.setHex(0xcbd5e1);
+        stadium.roofCanopyMat.emissiveIntensity = 0.06;
+        stadium.volumetricBeamsGroup.visible = false;
+        stadium.nightMotes.visible = true;
+        surroundings.streetLampMat.emissiveIntensity = 0.85;
+        surroundings.practiceLampMat.emissiveIntensity = 0.82;
+        surroundings.nightGlowMaterials.forEach((m) => {
+          m.emissiveIntensity = 0.36;
+        });
+        if (bloomPass) {
+          bloomPass.strength = 0.09;
+          bloomPass.threshold = 1.3;
+        }
+        renderer.toneMappingExposure = 0.96;
       }
     };
 
@@ -340,11 +394,11 @@ export default function StadiumViewport({
       stadium.standHighlightRings.forEach((mesh, standId) => {
         const mat = mesh.material as THREE.MeshStandardMaterial;
         if (standId === currStand && currMode === 'stand') {
-          mat.emissiveIntensity = 1.9;
+          mat.emissiveIntensity = 1.05;
         } else if (standId === hoveredStandId) {
-          mat.emissiveIntensity = 1.65;
+          mat.emissiveIntensity = 0.9;
         } else {
-          mat.emissiveIntensity = 0.22;
+          mat.emissiveIntensity = 0.18;
         }
       });
 
@@ -378,8 +432,8 @@ export default function StadiumViewport({
       if (mode === 'overview') {
         controls.enabled = true;
         controls.minDistance = 42;
-        controls.maxDistance = 325;
-        targetCamPos.set(142, 118, 146);
+        controls.maxDistance = 460;
+        targetCamPos.set(162, 134, 166);
         targetLookAt.set(0, 6, 0);
         desiredFov = 46;
         isTransitioning = true;
@@ -594,6 +648,12 @@ export default function StadiumViewport({
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      if (composer) {
+        composer.setSize(w, h);
+      }
+      if (bloomPass) {
+        bloomPass.resolution.set(Math.max(1, w / 2), Math.max(1, h / 2));
+      }
     };
     window.addEventListener('resize', handleResize);
 
@@ -663,6 +723,15 @@ export default function StadiumViewport({
 
       stadium.ledRibbonTex.offset.x = (stadium.ledRibbonTex.offset.x + dt * 0.032) % 1;
 
+      // Animate Ahmedabad Metro train smoothly along the elevated NW viaduct
+      const metroOffset = ((elapsed * 22) % 520) - 260;
+      stadium.surroundings.metroTrain.position
+        .copy(stadium.surroundings.metroTrackOrigin)
+        .addScaledVector(stadium.surroundings.metroTrackDir, metroOffset);
+
+      // Gentle flowing ring-road matchday traffic around Motera stadium complex
+      stadium.surroundings.trafficRingGroup.rotation.y = elapsed * 0.045;
+
       stadium.spidercamGroup.position.set(
         Math.sin(elapsed * 0.22) * 28,
         22 + Math.sin(elapsed * 0.45) * 3.5,
@@ -728,7 +797,11 @@ export default function StadiumViewport({
         controls.update();
       }
 
-      renderer.render(scene, camera);
+      if (composer) {
+        composer.render();
+      } else {
+        renderer.render(scene, camera);
+      }
       projectStandPins();
 
       if (isSoftwareGl) {
@@ -754,6 +827,7 @@ export default function StadiumViewport({
       renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
 
       controls.dispose();
+      composer?.dispose();
       envRT.dispose();
       Object.values(skyTextures).forEach((t) => t.dispose());
       stadium.disposables.geometries.forEach((g) => g.dispose());

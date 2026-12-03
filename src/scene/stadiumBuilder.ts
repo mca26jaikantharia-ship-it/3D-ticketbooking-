@@ -1,14 +1,20 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { STADIUM_GATES, STADIUM_GEOMETRY, STADIUM_STANDS } from '../data/stadiumData';
+import { STADIUM_GEOMETRY, STADIUM_STANDS } from '../data/stadiumData';
 import type { SeatNode, StandInfo } from '../types/stadium';
+import { buildMoteraSurroundings, type SurroundingsHandles } from './surroundingsBuilder';
 import {
+  createBoundaryCushionTexture,
+  createConcreteNormalMap,
   createConcreteTexture,
+  createGcaSignageTexture,
+  createGrassNormalMap,
   createHospitalitySuitesTexture,
   createLedRibbonTexture,
-  createMoteraCityGroundTexture,
   createOutfieldGrassTexture,
+  createPitchNormalMap,
   createPitchTexture,
+  createPtfeCanopyNormalMap,
   createPtfeCanopyTexture,
   createScoreboardTexture,
 } from './textures';
@@ -21,12 +27,13 @@ export interface BuiltStadiumHandles {
   ledRingMat: THREE.MeshStandardMaterial;
   ledRibbonTex: THREE.CanvasTexture;
   hospitalityMat: THREE.MeshStandardMaterial;
-  roofCanopyMat: THREE.MeshStandardMaterial;
+  roofCanopyMat: THREE.MeshPhysicalMaterial;
   volumetricBeamsGroup: THREE.Group;
   nightMotes: THREE.Points;
   spidercamGroup: THREE.Group;
   scoreboardScreens: THREE.Mesh[];
   selectedBeacon: THREE.Group;
+  surroundings: SurroundingsHandles;
   disposables: {
     geometries: THREE.BufferGeometry[];
     materials: THREE.Material[];
@@ -49,9 +56,14 @@ const MOTERA_UPPER_GOLD = new THREE.Color('#f4ae2b');
 export function writeRealMoteraSeatColor(seat: SeatNode, target: THREE.Color): void {
   const rowT = seat.rowIndex / 9; // 0 (front) -> 1 (back)
 
+  // Subtle deterministic sun-weathering micro-variation per seat so rows feel genuinely real
+  const seed = Math.sin(seat.rowIndex * 43.17 + seat.seatNumber * 19.73 + seat.azimuthRad * 11.3);
+  const microShade = 0.96 + (seed - Math.floor(seed)) * 0.08;
+
   // Lower tier (Rows A..K): rich vermilion-orange bucket seats
   if (seat.elevationM < 15) {
     target.copy(MOTERA_LOWER_FRONT).lerp(MOTERA_LOWER_BACK, rowT * 0.85);
+    target.multiplyScalar(microShade);
     return;
   }
 
@@ -69,6 +81,7 @@ export function writeRealMoteraSeatColor(seat: SeatNode, target: THREE.Color): v
   } else {
     target.copy(MOTERA_UPPER_NAVY);
   }
+  target.multiplyScalar(microShade);
 }
 
 /**
@@ -177,71 +190,497 @@ function createStandRailHighlight(
   return geo;
 }
 
+type CricketRole =
+  | 'batter-striker'
+  | 'batter-nonstriker'
+  | 'bowler'
+  | 'wicketkeeper'
+  | 'fielder'
+  | 'umpire';
+
 /**
- * Composite 6-part cricket player grounded cleanly at y = 0
+ * Creates a soft radial ground contact shadow texture so players look naturally planted on turf/clay
+ */
+function createContactShadowTexture(): THREE.CanvasTexture {
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const grad = ctx.createRadialGradient(size / 2, size / 2, 4, size / 2, size / 2, size / 2);
+  grad.addColorStop(0, 'rgba(6, 12, 8, 0.56)');
+  grad.addColorStop(0.55, 'rgba(6, 12, 8, 0.24)');
+  grad.addColorStop(1, 'rgba(6, 12, 8, 0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * Shared reusable geometries & materials for anatomically proportioned posed cricket players
+ */
+interface PlayerSharedKit {
+  thighGeo: THREE.CylinderGeometry;
+  shinGeo: THREE.CylinderGeometry;
+  padGeo: THREE.CylinderGeometry;
+  padKneeGeo: THREE.SphereGeometry;
+  shoeGeo: THREE.BoxGeometry;
+  pelvisGeo: THREE.CylinderGeometry;
+  chestGeo: THREE.CylinderGeometry;
+  collarGeo: THREE.CylinderGeometry;
+  shoulderGeo: THREE.SphereGeometry;
+  upperArmGeo: THREE.CylinderGeometry;
+  forearmGeo: THREE.CylinderGeometry;
+  handGeo: THREE.SphereGeometry;
+  gloveGeo: THREE.BoxGeometry;
+  neckGeo: THREE.CylinderGeometry;
+  headGeo: THREE.SphereGeometry;
+  helmetShellGeo: THREE.SphereGeometry;
+  helmetPeakGeo: THREE.CylinderGeometry;
+  grilleGeo: THREE.TorusGeometry;
+  capCrownGeo: THREE.SphereGeometry;
+  capBrimGeo: THREE.BoxGeometry;
+  sunHatBrimGeo: THREE.CylinderGeometry;
+  batBladeGeo: THREE.BoxGeometry;
+  batHandleGeo: THREE.CylinderGeometry;
+  ballGeo: THREE.SphereGeometry;
+  shadowDiscGeo: THREE.CircleGeometry;
+  shadowMat: THREE.MeshBasicMaterial;
+  padMat: THREE.MeshStandardMaterial;
+  shoeMat: THREE.MeshStandardMaterial;
+  grilleMat: THREE.MeshStandardMaterial;
+  batWoodMat: THREE.MeshStandardMaterial;
+  batGripMat: THREE.MeshStandardMaterial;
+  ballMat: THREE.MeshStandardMaterial;
+  sunHatMat: THREE.MeshStandardMaterial;
+  hairMat: THREE.MeshStandardMaterial;
+}
+
+function createPlayerSharedKit(
+  geometries: THREE.BufferGeometry[],
+  materials: THREE.Material[],
+  textures: THREE.Texture[]
+): PlayerSharedKit {
+  const shadowTex = createContactShadowTexture();
+  textures.push(shadowTex);
+
+  const thighGeo = new THREE.CylinderGeometry(0.105, 0.088, 0.44, 10);
+  const shinGeo = new THREE.CylinderGeometry(0.084, 0.068, 0.42, 10);
+  const padGeo = new THREE.CylinderGeometry(0.118, 0.098, 0.56, 10);
+  const padKneeGeo = new THREE.SphereGeometry(0.115, 10, 8);
+  const shoeGeo = new THREE.BoxGeometry(0.125, 0.085, 0.27);
+  const pelvisGeo = new THREE.CylinderGeometry(0.195, 0.19, 0.22, 12);
+  const chestGeo = new THREE.CylinderGeometry(0.245, 0.195, 0.5, 12);
+  const collarGeo = new THREE.CylinderGeometry(0.105, 0.125, 0.075, 10);
+  const shoulderGeo = new THREE.SphereGeometry(0.085, 8, 8);
+  const upperArmGeo = new THREE.CylinderGeometry(0.068, 0.058, 0.3, 8);
+  const forearmGeo = new THREE.CylinderGeometry(0.056, 0.048, 0.28, 8);
+  const handGeo = new THREE.SphereGeometry(0.052, 8, 8);
+  const gloveGeo = new THREE.BoxGeometry(0.1, 0.13, 0.11);
+  const neckGeo = new THREE.CylinderGeometry(0.065, 0.072, 0.1, 8);
+  const headGeo = new THREE.SphereGeometry(0.132, 12, 12);
+  const helmetShellGeo = new THREE.SphereGeometry(0.152, 12, 10, 0, Math.PI * 2, 0, Math.PI * 0.68);
+  const helmetPeakGeo = new THREE.CylinderGeometry(0.145, 0.155, 0.024, 10, 1, false, -0.7, 1.4);
+  const grilleGeo = new THREE.TorusGeometry(0.125, 0.012, 6, 12, Math.PI);
+  const capCrownGeo = new THREE.SphereGeometry(0.14, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.52);
+  const capBrimGeo = new THREE.BoxGeometry(0.18, 0.018, 0.14);
+  const sunHatBrimGeo = new THREE.CylinderGeometry(0.25, 0.27, 0.022, 14);
+  const batBladeGeo = new THREE.BoxGeometry(0.108, 0.56, 0.042);
+  const batHandleGeo = new THREE.CylinderGeometry(0.019, 0.022, 0.3, 8);
+  const ballGeo = new THREE.SphereGeometry(0.038, 8, 8);
+  const shadowDiscGeo = new THREE.CircleGeometry(0.72, 16);
+  shadowDiscGeo.rotateX(-Math.PI / 2);
+
+  geometries.push(
+    thighGeo,
+    shinGeo,
+    padGeo,
+    padKneeGeo,
+    shoeGeo,
+    pelvisGeo,
+    chestGeo,
+    collarGeo,
+    shoulderGeo,
+    upperArmGeo,
+    forearmGeo,
+    handGeo,
+    gloveGeo,
+    neckGeo,
+    headGeo,
+    helmetShellGeo,
+    helmetPeakGeo,
+    grilleGeo,
+    capCrownGeo,
+    capBrimGeo,
+    sunHatBrimGeo,
+    batBladeGeo,
+    batHandleGeo,
+    ballGeo,
+    shadowDiscGeo
+  );
+
+  const shadowMat = new THREE.MeshBasicMaterial({
+    map: shadowTex,
+    transparent: true,
+    depthWrite: false,
+    opacity: 0.82,
+  });
+  const padMat = new THREE.MeshStandardMaterial({ color: 0xf4f6f9, roughness: 0.58, metalness: 0.02 });
+  const shoeMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.52, metalness: 0.04 });
+  const grilleMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.34, metalness: 0.78 });
+  const batWoodMat = new THREE.MeshStandardMaterial({ color: 0xe2c38f, roughness: 0.52, metalness: 0.02 });
+  const batGripMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.78 });
+  const ballMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.36, metalness: 0.05 });
+  const sunHatMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.74 });
+  const hairMat = new THREE.MeshStandardMaterial({ color: 0x1c1917, roughness: 0.85 });
+
+  materials.push(
+    shadowMat,
+    padMat,
+    shoeMat,
+    grilleMat,
+    batWoodMat,
+    batGripMat,
+    ballMat,
+    sunHatMat,
+    hairMat
+  );
+
+  return {
+    thighGeo,
+    shinGeo,
+    padGeo,
+    padKneeGeo,
+    shoeGeo,
+    pelvisGeo,
+    chestGeo,
+    collarGeo,
+    shoulderGeo,
+    upperArmGeo,
+    forearmGeo,
+    handGeo,
+    gloveGeo,
+    neckGeo,
+    headGeo,
+    helmetShellGeo,
+    helmetPeakGeo,
+    grilleGeo,
+    capCrownGeo,
+    capBrimGeo,
+    sunHatBrimGeo,
+    batBladeGeo,
+    batHandleGeo,
+    ballGeo,
+    shadowDiscGeo,
+    shadowMat,
+    padMat,
+    shoeMat,
+    grilleMat,
+    batWoodMat,
+    batGripMat,
+    ballMat,
+    sunHatMat,
+    hairMat,
+  };
+}
+
+/**
+ * Anatomically proportioned, role-posed multi-part cricket athlete with authentic kit & ground contact shadow
  */
 function createCricketPlayer(
+  role: CricketRole,
   jerseyColor: number,
+  accentColor: number,
   trouserColor: number,
-  hasBat: boolean,
-  hasHelmet: boolean,
-  geometries: THREE.BufferGeometry[],
+  skinHex: number,
+  kit: PlayerSharedKit,
   materials: THREE.Material[]
 ): THREE.Group {
   const group = new THREE.Group();
-  const jerseyMat = new THREE.MeshStandardMaterial({ color: jerseyColor, roughness: 0.62 });
-  const trouserMat = new THREE.MeshStandardMaterial({ color: trouserColor, roughness: 0.7 });
-  const skinMat = new THREE.MeshStandardMaterial({ color: 0xc68642, roughness: 0.58 });
-  const padMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.42 });
-  const shoeMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.5 });
-  materials.push(jerseyMat, trouserMat, skinMat, padMat, shoeMat);
 
-  const legGeo = new THREE.CylinderGeometry(0.11, 0.09, 0.82, 8);
-  const shoeGeo = new THREE.BoxGeometry(0.14, 0.09, 0.26);
-  geometries.push(legGeo, shoeGeo);
+  const jerseyMat = new THREE.MeshStandardMaterial({ color: jerseyColor, roughness: 0.74, metalness: 0.02 });
+  const accentMat = new THREE.MeshStandardMaterial({ color: accentColor, roughness: 0.68, metalness: 0.04 });
+  const trouserMat = new THREE.MeshStandardMaterial({ color: trouserColor, roughness: 0.78, metalness: 0.02 });
+  const skinMat = new THREE.MeshStandardMaterial({ color: skinHex, roughness: 0.64, metalness: 0.02 });
+  const helmetMat = new THREE.MeshStandardMaterial({ color: jerseyColor, roughness: 0.36, metalness: 0.14 });
+  materials.push(jerseyMat, accentMat, trouserMat, skinMat, helmetMat);
 
-  const leftLeg = new THREE.Mesh(legGeo, hasBat ? padMat : trouserMat);
-  leftLeg.position.set(-0.14, 0.45, 0);
-  const rightLeg = new THREE.Mesh(legGeo, hasBat ? padMat : trouserMat);
-  rightLeg.position.set(0.14, 0.45, 0);
-  const shoeL = new THREE.Mesh(shoeGeo, shoeMat);
-  shoeL.position.set(-0.14, 0.045, 0.04);
-  const shoeR = new THREE.Mesh(shoeGeo, shoeMat);
-  shoeR.position.set(0.14, 0.045, 0.04);
+  // Soft radial contact shadow so the athlete feels firmly planted on the turf or clay
+  const contactShadow = new THREE.Mesh(kit.shadowDiscGeo, kit.shadowMat);
+  contactShadow.position.y = 0.015;
+  group.add(contactShadow);
 
-  const torsoGeo = new THREE.CylinderGeometry(0.24, 0.2, 0.68, 10);
-  geometries.push(torsoGeo);
-  const torso = new THREE.Mesh(torsoGeo, jerseyMat);
-  torso.position.set(0, 1.15, 0);
+  const isBatter = role === 'batter-striker' || role === 'batter-nonstriker';
+  const hasPads = isBatter || role === 'wicketkeeper';
+  const hasHelmet = isBatter || role === 'wicketkeeper';
+  const hasGloves = isBatter || role === 'wicketkeeper';
 
-  const headGeo = new THREE.SphereGeometry(0.16, 10, 10);
-  geometries.push(headGeo);
-  const head = new THREE.Mesh(headGeo, hasHelmet ? jerseyMat : skinMat);
-  head.position.set(0, 1.66, 0);
+  // Role-specific athletic posture metrics
+  const isCrouch = role === 'batter-striker' || role === 'wicketkeeper' || role === 'fielder';
+  const crouchDrop = role === 'wicketkeeper' ? 0.24 : role === 'batter-striker' ? 0.11 : role === 'fielder' ? 0.09 : 0;
+  const hipY = 0.92 - crouchDrop;
+  const stanceWidth = role === 'wicketkeeper' ? 0.23 : role === 'fielder' ? 0.21 : 0.16;
 
-  const armGeo = new THREE.CylinderGeometry(0.065, 0.06, 0.56, 8);
-  geometries.push(armGeo);
-  const leftArm = new THREE.Mesh(armGeo, jerseyMat);
-  leftArm.position.set(-0.29, 1.18, 0.08);
-  leftArm.rotation.x = -0.35;
-  const rightArm = new THREE.Mesh(armGeo, jerseyMat);
-  rightArm.position.set(0.29, 1.18, 0.08);
-  rightArm.rotation.x = -0.35;
+  // Build articulated left & right legs
+  const buildLeg = (side: -1 | 1) => {
+    const legRoot = new THREE.Group();
+    const isBowlerLead = role === 'bowler' && side === -1;
+    const isBowlerTrail = role === 'bowler' && side === 1;
+    const zOffset = isBowlerLead ? 0.28 : isBowlerTrail ? -0.24 : role === 'batter-striker' && side === -1 ? 0.09 : 0;
+    legRoot.position.set(side * stanceWidth, hipY, zOffset * 0.35);
 
-  group.add(leftLeg, rightLeg, shoeL, shoeR, torso, head, leftArm, rightArm);
+    const thighAngleX = isBowlerLead
+      ? -0.44
+      : isBowlerTrail
+        ? 0.42
+        : role === 'wicketkeeper'
+          ? -0.68
+          : isCrouch
+            ? -0.34
+            : 0;
+    const shinAngleX = isBowlerLead
+      ? 0.18
+      : isBowlerTrail
+        ? 0.38
+        : role === 'wicketkeeper'
+          ? 0.72
+          : isCrouch
+            ? 0.36
+            : 0;
 
-  if (hasBat) {
-    const batGeo = new THREE.BoxGeometry(0.11, 0.88, 0.045);
-    const batMat = new THREE.MeshStandardMaterial({ color: 0xe6c896, roughness: 0.48 });
-    geometries.push(batGeo);
-    materials.push(batMat);
-    const bat = new THREE.Mesh(batGeo, batMat);
-    bat.position.set(0.16, 0.56, 0.34);
-    bat.rotation.x = 0.22;
-    group.add(bat);
+    const thigh = new THREE.Mesh(kit.thighGeo, trouserMat);
+    thigh.position.set(0, -0.2, 0);
+    thigh.rotation.x = thighAngleX;
+    thigh.castShadow = true;
+    legRoot.add(thigh);
+
+    const kneeY = -0.4 * Math.cos(thighAngleX);
+    const kneeZ = -0.4 * Math.sin(thighAngleX);
+
+    const shinGroup = new THREE.Group();
+    shinGroup.position.set(0, kneeY, kneeZ);
+    shinGroup.rotation.x = shinAngleX;
+
+    if (hasPads) {
+      const pad = new THREE.Mesh(kit.padGeo, kit.padMat);
+      pad.position.set(0, -0.22, 0.03);
+      pad.castShadow = true;
+      const kneeRoll = new THREE.Mesh(kit.padKneeGeo, kit.padMat);
+      kneeRoll.position.set(0, 0.03, 0.05);
+      kneeRoll.scale.set(1.0, 0.75, 0.85);
+      shinGroup.add(pad, kneeRoll);
+    } else {
+      const shin = new THREE.Mesh(kit.shinGeo, trouserMat);
+      shin.position.set(0, -0.21, 0);
+      shin.castShadow = true;
+      shinGroup.add(shin);
+    }
+
+    const shoe = new THREE.Mesh(kit.shoeGeo, kit.shoeMat);
+    shoe.position.set(0, -0.42, 0.06);
+    shoe.rotation.x = -shinAngleX * 0.7;
+    shoe.castShadow = true;
+    shinGroup.add(shoe);
+
+    legRoot.add(shinGroup);
+    return legRoot;
+  };
+
+  group.add(buildLeg(-1), buildLeg(1));
+
+  // Upper Body Assembly (Pelvis + Chest + Collar + Head + Arms)
+  const upperBody = new THREE.Group();
+  upperBody.position.set(0, hipY, 0);
+  if (role === 'wicketkeeper') {
+    upperBody.rotation.x = 0.42;
+  } else if (role === 'batter-striker') {
+    upperBody.rotation.x = 0.22;
+    upperBody.rotation.y = -0.28;
+  } else if (role === 'fielder') {
+    upperBody.rotation.x = 0.25;
+  } else if (role === 'bowler') {
+    upperBody.rotation.x = 0.16;
+    upperBody.rotation.y = 0.22;
   }
 
+  const pelvis = new THREE.Mesh(kit.pelvisGeo, trouserMat);
+  pelvis.position.y = 0.05;
+  pelvis.castShadow = true;
+
+  const chest = new THREE.Mesh(kit.chestGeo, jerseyMat);
+  chest.position.y = 0.36;
+  chest.scale.set(1.06, 1.0, 0.82);
+  chest.castShadow = true;
+
+  // Team accent chest stripe & collar
+  const stripe = new THREE.Mesh(kit.collarGeo, accentMat);
+  stripe.position.set(0, 0.42, 0);
+  stripe.scale.set(2.35, 1.25, 1.95);
+
+  const collar = new THREE.Mesh(kit.collarGeo, accentMat);
+  collar.position.set(0, 0.62, 0);
+
+  upperBody.add(pelvis, chest, stripe, collar);
+
+  // Articulated Arms
+  const buildArm = (side: -1 | 1) => {
+    const arm = new THREE.Group();
+    arm.position.set(side * 0.27, 0.56, 0);
+
+    const shoulder = new THREE.Mesh(kit.shoulderGeo, jerseyMat);
+    const upperArm = new THREE.Mesh(kit.upperArmGeo, jerseyMat);
+    upperArm.position.y = -0.14;
+    upperArm.castShadow = true;
+
+    const forearm = new THREE.Mesh(kit.forearmGeo, isBatter ? jerseyMat : skinMat);
+    forearm.position.set(0, -0.36, 0.08);
+    forearm.rotation.x = -0.52;
+    forearm.castShadow = true;
+
+    const hand = new THREE.Mesh(hasGloves ? kit.gloveGeo : kit.handGeo, hasGloves ? kit.padMat : skinMat);
+    hand.position.set(0, -0.49, 0.18);
+
+    arm.add(shoulder, upperArm, forearm, hand);
+
+    if (role === 'batter-striker') {
+      arm.rotation.x = side === 1 ? -0.68 : -0.58;
+      arm.rotation.z = side === 1 ? -0.36 : 0.36;
+    } else if (role === 'batter-nonstriker') {
+      arm.rotation.x = side === 1 ? -0.25 : -0.1;
+      arm.rotation.z = side * 0.14;
+    } else if (role === 'bowler') {
+      if (side === 1) {
+        // High bowling release arm holding the cricket ball
+        arm.rotation.x = -2.45;
+        arm.rotation.z = -0.18;
+        const ball = new THREE.Mesh(kit.ballGeo, kit.ballMat);
+        ball.position.set(0, -0.53, 0.21);
+        arm.add(ball);
+      } else {
+        // Front balance arm pulling down
+        arm.rotation.x = -0.65;
+        arm.rotation.z = 0.42;
+      }
+    } else if (role === 'wicketkeeper') {
+      arm.rotation.x = -0.78;
+      arm.rotation.z = side * -0.28;
+    } else if (role === 'fielder') {
+      arm.rotation.x = -0.52;
+      arm.rotation.z = side * -0.12;
+    } else {
+      // Umpire standing tall with hands behind/at sides
+      arm.rotation.x = 0.12;
+      arm.rotation.z = side * 0.08;
+    }
+
+    return arm;
+  };
+  upperBody.add(buildArm(-1), buildArm(1));
+
+  // Neck, Head, Helmet / Cap / Umpire Sun Hat
+  const neck = new THREE.Mesh(kit.neckGeo, skinMat);
+  neck.position.set(0, 0.67, 0);
+  const head = new THREE.Mesh(kit.headGeo, skinMat);
+  head.position.set(0, 0.79, 0.01);
+  head.castShadow = true;
+  upperBody.add(neck, head);
+
+  if (hasHelmet) {
+    const shell = new THREE.Mesh(kit.helmetShellGeo, helmetMat);
+    shell.position.set(0, 0.81, -0.01);
+    shell.castShadow = true;
+    const peak = new THREE.Mesh(kit.helmetPeakGeo, helmetMat);
+    peak.position.set(0, 0.84, 0.08);
+    peak.rotation.x = 0.15;
+    const grille = new THREE.Mesh(kit.grilleGeo, kit.grilleMat);
+    grille.position.set(0, 0.75, 0.055);
+    grille.rotation.x = Math.PI / 2;
+    upperBody.add(shell, peak, grille);
+  } else if (role === 'umpire') {
+    const crown = new THREE.Mesh(kit.capCrownGeo, kit.sunHatMat);
+    crown.position.set(0, 0.83, 0);
+    const brim = new THREE.Mesh(kit.sunHatBrimGeo, kit.sunHatMat);
+    brim.position.set(0, 0.845, 0);
+    brim.castShadow = true;
+    upperBody.add(crown, brim);
+  } else if (role === 'fielder') {
+    const cap = new THREE.Mesh(kit.capCrownGeo, helmetMat);
+    cap.position.set(0, 0.83, 0);
+    const brim = new THREE.Mesh(kit.capBrimGeo, accentMat);
+    brim.position.set(0, 0.835, 0.13);
+    upperBody.add(cap, brim);
+  } else {
+    // Bowler natural hair crown
+    const hair = new THREE.Mesh(kit.capCrownGeo, kit.hairMat);
+    hair.position.set(0, 0.825, -0.01);
+    upperBody.add(hair);
+  }
+
+  // English Willow Cricket Bat (Handle + Grip + Tapered Blade)
+  if (isBatter) {
+    const batGroup = new THREE.Group();
+    const handle = new THREE.Mesh(kit.batHandleGeo, kit.batGripMat);
+    handle.position.y = 0.42;
+    const blade = new THREE.Mesh(kit.batBladeGeo, kit.batWoodMat);
+    blade.position.y = 0;
+    blade.castShadow = true;
+    batGroup.add(handle, blade);
+
+    if (role === 'batter-striker') {
+      batGroup.position.set(0.06, -0.26, 0.42);
+      batGroup.rotation.set(0.32, 0.18, -0.14);
+    } else {
+      batGroup.position.set(0.32, -0.34, 0.24);
+      batGroup.rotation.set(0.14, 0, -0.06);
+    }
+    upperBody.add(batGroup);
+  }
+
+  group.add(upperBody);
   return group;
+}
+
+/**
+ * Broadcast TV Camera Operator on Tripod stationed outside the boundary cushion
+ */
+function createBroadcastCameraman(
+  kit: PlayerSharedKit,
+  geometries: THREE.BufferGeometry[],
+  materials: THREE.Material[]
+): THREE.Group {
+  const g = new THREE.Group();
+  const op = createCricketPlayer('umpire', 0x1e293b, 0x38bdf8, 0x0f172a, 0xb87b48, kit, materials);
+  op.position.set(0, 0, -0.58);
+  g.add(op);
+
+  const tripodMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.65, roughness: 0.35 });
+  const lensMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, metalness: 0.8, roughness: 0.18 });
+  const legGeo = new THREE.CylinderGeometry(0.025, 0.02, 1.48, 6);
+  const camBoxGeo = new THREE.BoxGeometry(0.32, 0.34, 0.72);
+  const camLensGeo = new THREE.CylinderGeometry(0.11, 0.13, 0.44, 10);
+  camLensGeo.rotateX(Math.PI / 2);
+  geometries.push(legGeo, camBoxGeo, camLensGeo);
+  materials.push(tripodMat, lensMat);
+
+  for (let i = 0; i < 3; i++) {
+    const a = (i / 3) * Math.PI * 2;
+    const leg = new THREE.Mesh(legGeo, tripodMat);
+    leg.position.set(Math.cos(a) * 0.24, 0.72, Math.sin(a) * 0.24);
+    leg.rotation.z = Math.cos(a) * 0.24;
+    leg.rotation.x = -Math.sin(a) * 0.24;
+    leg.castShadow = true;
+    g.add(leg);
+  }
+  const camBox = new THREE.Mesh(camBoxGeo, tripodMat);
+  camBox.position.set(0, 1.52, 0);
+  camBox.castShadow = true;
+  const camLens = new THREE.Mesh(camLensGeo, lensMat);
+  camLens.position.set(0, 1.52, 0.48);
+  g.add(camBox, camLens);
+
+  return g;
 }
 
 /**
@@ -255,16 +694,16 @@ function createWicketSet(
   const stumpGeo = new THREE.CylinderGeometry(0.022, 0.024, 0.72, 8);
   const bailGeo = new THREE.CylinderGeometry(0.012, 0.012, 0.11, 6);
   const stumpMat = new THREE.MeshStandardMaterial({
-    color: 0xf8fafc,
+    color: 0xf1f5f9,
     emissive: 0x38bdf8,
-    emissiveIntensity: 0.25,
-    roughness: 0.3,
+    emissiveIntensity: 0.12,
+    roughness: 0.35,
   });
   const bailMat = new THREE.MeshStandardMaterial({
     color: 0xf59e0b,
     emissive: 0xf59e0b,
-    emissiveIntensity: 0.65,
-    roughness: 0.25,
+    emissiveIntensity: 0.28,
+    roughness: 0.3,
   });
   geometries.push(stumpGeo, bailGeo);
   materials.push(stumpMat, bailMat);
@@ -272,6 +711,7 @@ function createWicketSet(
   [-0.115, 0, 0.115].forEach((x) => {
     const stump = new THREE.Mesh(stumpGeo, stumpMat);
     stump.position.set(x, 0.36, 0);
+    stump.castShadow = true;
     g.add(stump);
   });
 
@@ -338,42 +778,71 @@ function createTeamDugout(
 }
 
 /**
- * Authentic curved Motera molded stadium bucket seat (matching Photo 2!)
+ * Sculpted ergonomic tip-up injection-molded stadium bucket seat
+ * Features curved waterfall front lip, contoured lumbar backrest, rounded headrest crest & armrests
  */
 function createContouredSeatGeometry(): THREE.BufferGeometry {
-  // Fold-down seat pan
-  const pan = new THREE.BoxGeometry(1.06, 0.16, 0.82);
-  pan.translate(0, 0.36, 0.06);
+  const parts: THREE.BufferGeometry[] = [];
 
-  // Curved ergonomic backrest shell
-  const backLower = new THREE.BoxGeometry(1.04, 0.48, 0.15);
-  backLower.rotateX(-0.12);
-  backLower.translate(0, 0.68, -0.32);
+  // Contoured fold-down seat pan tilted slightly back for ergonomic comfort
+  const panCore = new THREE.BoxGeometry(0.98, 0.13, 0.68);
+  panCore.rotateX(0.06);
+  panCore.translate(0, 0.37, 0.02);
+  parts.push(panCore);
 
-  const backUpper = new THREE.BoxGeometry(0.96, 0.44, 0.14);
+  // Smooth waterfall front lip cylinder roll
+  const frontLip = new THREE.CylinderGeometry(0.075, 0.075, 0.98, 8);
+  frontLip.rotateZ(Math.PI / 2);
+  frontLip.translate(0, 0.34, 0.36);
+  parts.push(frontLip);
+
+  // Ergonomic curved multi-segment backrest shell (lumbar + upper shoulder cradle)
+  const backLumbar = new THREE.BoxGeometry(0.96, 0.42, 0.12);
+  backLumbar.rotateX(-0.14);
+  backLumbar.translate(0, 0.64, -0.32);
+  parts.push(backLumbar);
+
+  const backUpper = new THREE.BoxGeometry(0.92, 0.44, 0.11);
   backUpper.rotateX(-0.22);
-  backUpper.translate(0, 1.08, -0.4);
+  backUpper.translate(0, 1.01, -0.4);
+  parts.push(backUpper);
 
-  // Tapered support riser leg
-  const pedestal = new THREE.BoxGeometry(0.28, 0.36, 0.32);
-  pedestal.translate(0, 0.18, -0.06);
+  // Curved side wings cradling the backrest for authentic bucket-seat silhouette
+  const wingL = new THREE.BoxGeometry(0.11, 0.72, 0.16);
+  wingL.rotateY(0.28);
+  wingL.rotateX(-0.17);
+  wingL.translate(-0.46, 0.82, -0.32);
+  const wingR = new THREE.BoxGeometry(0.11, 0.72, 0.16);
+  wingR.rotateY(-0.28);
+  wingR.rotateX(-0.17);
+  wingR.translate(0.46, 0.82, -0.32);
+  parts.push(wingL, wingR);
 
-  // Compact molded side bolsters
-  const sideL = new THREE.BoxGeometry(0.09, 0.24, 0.56);
-  sideL.translate(-0.5, 0.54, 0.02);
-  const sideR = new THREE.BoxGeometry(0.09, 0.24, 0.56);
-  sideR.translate(0.5, 0.54, 0.02);
+  // Rounded top backrest crest roll (looks ultra-clean in first-person Seat View!)
+  const crest = new THREE.CylinderGeometry(0.065, 0.065, 0.9, 8);
+  crest.rotateZ(Math.PI / 2);
+  crest.translate(0, 1.21, -0.45);
+  parts.push(crest);
 
-  const merged = mergeGeometries([pan, backLower, backUpper, pedestal, sideL, sideR], false);
-  pan.dispose();
-  backLower.dispose();
-  backUpper.dispose();
-  pedestal.dispose();
-  sideL.dispose();
-  sideR.dispose();
+  // Contoured side armrests
+  const armL = new THREE.CylinderGeometry(0.045, 0.045, 0.52, 6);
+  armL.rotateX(Math.PI / 2);
+  armL.translate(-0.5, 0.57, 0.02);
+  const armR = new THREE.CylinderGeometry(0.045, 0.045, 0.52, 6);
+  armR.rotateX(Math.PI / 2);
+  armR.translate(0.5, 0.57, 0.02);
+  parts.push(armL, armR);
+
+  // Compact cantilever riser pedestal anchoring to concrete step
+  const pedestal = new THREE.BoxGeometry(0.24, 0.34, 0.26);
+  pedestal.translate(0, 0.17, -0.14);
+  parts.push(pedestal);
+
+  const merged = mergeGeometries(parts, false);
+  parts.forEach((p) => p.dispose());
 
   if (!merged) {
-    return new THREE.BoxGeometry(1.04, 0.96, 0.82);
+    return new THREE.BoxGeometry(1.0, 0.96, 0.78);
   }
   merged.computeVertexNormals();
   return merged;
@@ -390,226 +859,59 @@ export function buildNarendraModiStadium(
   const textures: THREE.Texture[] = [];
 
   const grassTex = createOutfieldGrassTexture(maxAnisotropy);
+  const grassNorm = createGrassNormalMap(maxAnisotropy);
   const pitchTex = createPitchTexture(maxAnisotropy);
-  const cityGroundTex = createMoteraCityGroundTexture(maxAnisotropy);
+  const pitchNorm = createPitchNormalMap(maxAnisotropy);
+  const boundaryCushionTex = createBoundaryCushionTexture(maxAnisotropy);
   const ledRibbonTex = createLedRibbonTexture(maxAnisotropy);
   const hospitalityTex = createHospitalitySuitesTexture(maxAnisotropy);
   const ptfeCanopyTex = createPtfeCanopyTexture(maxAnisotropy);
+  const ptfeCanopyNorm = createPtfeCanopyNormalMap(maxAnisotropy);
   const scoreboardTex = createScoreboardTexture(matchShortTitle, maxAnisotropy);
   const concreteTex = createConcreteTexture(maxAnisotropy);
+  const concreteNorm = createConcreteNormalMap(maxAnisotropy);
+  const gcaSignTex = createGcaSignageTexture(maxAnisotropy);
   textures.push(
     grassTex,
+    grassNorm,
     pitchTex,
-    cityGroundTex,
+    pitchNorm,
+    boundaryCushionTex,
     ledRibbonTex,
     hospitalityTex,
     ptfeCanopyTex,
+    ptfeCanopyNorm,
     scoreboardTex,
-    concreteTex
+    concreteTex,
+    concreteNorm,
+    gcaSignTex
   );
-
-  // ==========================================================================
-  // 1. REAL MOTERA DUSK CITYSCAPE GROUND, METRO VIADUCT, PLAZA & TREES
-  // ==========================================================================
-  const cityGroundGeo = new THREE.PlaneGeometry(1180, 1180);
-  cityGroundGeo.rotateX(-Math.PI / 2);
-  const cityGroundMat = new THREE.MeshStandardMaterial({
-    map: cityGroundTex,
-    roughness: 0.92,
-    metalness: 0.05,
-  });
-  geometries.push(cityGroundGeo);
-  materials.push(cityGroundMat);
-  const cityGround = new THREE.Mesh(cityGroundGeo, cityGroundMat);
-  cityGround.position.y = -0.35;
-  cityGround.receiveShadow = true;
-  root.add(cityGround);
-
-  // Elevated Motera Stadium Metro Viaduct passing along North-West side (matches Photo 1!)
-  const viaductGroup = new THREE.Group();
-  const deckGeo = new THREE.BoxGeometry(440, 2.2, 11);
-  const pierGeo = new THREE.CylinderGeometry(1.4, 1.7, 13, 10);
-  const viaductMat = new THREE.MeshStandardMaterial({
-    color: 0x334155,
-    roughness: 0.8,
-    metalness: 0.15,
-  });
-  geometries.push(deckGeo, pierGeo);
-  materials.push(viaductMat);
-  const viaductDeck = new THREE.Mesh(deckGeo, viaductMat);
-  viaductDeck.position.y = 12.5;
-  viaductGroup.add(viaductDeck);
-  for (let p = -180; p <= 180; p += 36) {
-    const pier = new THREE.Mesh(pierGeo, viaductMat);
-    pier.position.set(p, 6.2, 0);
-    viaductGroup.add(pier);
-  }
-  viaductGroup.position.set(-145, -0.3, -210);
-  viaductGroup.rotation.y = 0.54;
-  root.add(viaductGroup);
-
-  // Motera Grand Concourse Plaza & Lamp Bollards
-  const plazaGeo = new THREE.RingGeometry(122, 178, 72);
-  plazaGeo.rotateX(-Math.PI / 2);
-  const plazaMat = new THREE.MeshStandardMaterial({
-    map: concreteTex,
-    color: 0x384150,
-    roughness: 0.85,
-    metalness: 0.08,
-  });
-  geometries.push(plazaGeo);
-  materials.push(plazaMat);
-  const plaza = new THREE.Mesh(plazaGeo, plazaMat);
-  plaza.position.y = -0.18;
-  plaza.receiveShadow = true;
-  root.add(plaza);
 
   const dummy = new THREE.Object3D();
 
-  // Exterior plaza architectural lamp bollards
-  const lampCount = 48;
-  const lampPoleGeo = new THREE.CylinderGeometry(0.14, 0.18, 4.8, 6);
-  lampPoleGeo.translate(0, 2.4, 0);
-  const lampHeadGeo = new THREE.SphereGeometry(0.36, 8, 8);
-  lampHeadGeo.translate(0, 4.9, 0);
-  const lampPoleMat = new THREE.MeshStandardMaterial({
-    color: 0x475569,
-    metalness: 0.7,
-    roughness: 0.3,
-  });
-  const lampHeadMat = new THREE.MeshStandardMaterial({
-    color: 0xfef3c7,
-    emissive: 0xf59e0b,
-    emissiveIntensity: 1.5,
-    roughness: 0.2,
-  });
-  geometries.push(lampPoleGeo, lampHeadGeo);
-  materials.push(lampPoleMat, lampHeadMat);
-
-  const lampPoleInst = new THREE.InstancedMesh(lampPoleGeo, lampPoleMat, lampCount);
-  const lampHeadInst = new THREE.InstancedMesh(lampHeadGeo, lampHeadMat, lampCount);
-  for (let i = 0; i < lampCount; i++) {
-    const a = (i / lampCount) * Math.PI * 2;
-    dummy.position.set(Math.cos(a) * 166, -0.18, Math.sin(a) * 170);
-    dummy.rotation.set(0, a, 0);
-    dummy.scale.set(1, 1, 1);
-    dummy.updateMatrix();
-    lampPoleInst.setMatrixAt(i, dummy.matrix);
-    lampHeadInst.setMatrixAt(i, dummy.matrix);
-  }
-  lampPoleInst.instanceMatrix.needsUpdate = true;
-  lampHeadInst.instanceMatrix.needsUpdate = true;
-  lampPoleInst.computeBoundingSphere();
-  lampHeadInst.computeBoundingSphere();
-  root.add(lampPoleInst, lampHeadInst);
-
-  // Landscaped perimeter tree groves
-  const treeCount = 96;
-  const trunkGeo = new THREE.CylinderGeometry(0.42, 0.65, 4.4, 7);
-  trunkGeo.translate(0, 2.2, 0);
-  const canopyGeo = new THREE.DodecahedronGeometry(3.2, 1);
-  canopyGeo.translate(0, 5.5, 0);
-  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4b382a, roughness: 0.92 });
-  const treeFoliageMat = new THREE.MeshStandardMaterial({ color: 0x204d30, roughness: 0.84 });
-  geometries.push(trunkGeo, canopyGeo);
-  materials.push(trunkMat, treeFoliageMat);
-
-  const trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCount);
-  const canopyInst = new THREE.InstancedMesh(canopyGeo, treeFoliageMat, treeCount);
-  const tintColor = new THREE.Color();
-  for (let i = 0; i < treeCount; i++) {
-    const angle = (i / treeCount) * Math.PI * 2;
-    const ringRadius = 194 + (i % 4) * 14 + Math.sin(i * 4.7) * 6;
-    const scale = 0.85 + ((i * 17) % 10) * 0.036;
-    dummy.position.set(Math.cos(angle) * ringRadius, -0.3, Math.sin(angle) * ringRadius);
-    dummy.rotation.set(0, angle, 0);
-    dummy.scale.set(scale, scale * (0.9 + (i % 4) * 0.09), scale);
-    dummy.updateMatrix();
-    trunkInst.setMatrixAt(i, dummy.matrix);
-    canopyInst.setMatrixAt(i, dummy.matrix);
-    tintColor.setHSL(0.36 + (i % 5) * 0.014, 0.38, 0.18 + (i % 4) * 0.03);
-    canopyInst.setColorAt(i, tintColor);
-  }
-  trunkInst.instanceMatrix.needsUpdate = true;
-  canopyInst.instanceMatrix.needsUpdate = true;
-  if (canopyInst.instanceColor) canopyInst.instanceColor.needsUpdate = true;
-  trunkInst.computeBoundingSphere();
-  canopyInst.computeBoundingSphere();
-  root.add(trunkInst, canopyInst);
-
-  // Surrounding low-rise Motera / Ahmedabad urban blocks
-  const towerCount = 68;
-  const towerGeo = new THREE.BoxGeometry(1, 1, 1);
-  towerGeo.translate(0, 0.5, 0);
-  const towerMat = new THREE.MeshStandardMaterial({
-    color: 0x1a2232,
-    emissive: 0x241d15,
-    emissiveIntensity: 0.28,
-    roughness: 0.72,
-    metalness: 0.25,
-  });
-  geometries.push(towerGeo);
-  materials.push(towerMat);
-  const towerInst = new THREE.InstancedMesh(towerGeo, towerMat, towerCount);
-  for (let i = 0; i < towerCount; i++) {
-    const a = (i / towerCount) * Math.PI * 2 + 0.12;
-    const dist = 250 + (i % 6) * 28;
-    const w = 13 + (i % 4) * 6;
-    const h = 11 + ((i * 17) % 28);
-    dummy.position.set(Math.cos(a) * dist, -0.4, Math.sin(a) * dist);
-    dummy.rotation.set(0, a, 0);
-    dummy.scale.set(w, h, w * 0.85);
-    dummy.updateMatrix();
-    towerInst.setMatrixAt(i, dummy.matrix);
-  }
-  towerInst.instanceMatrix.needsUpdate = true;
-  towerInst.computeBoundingSphere();
-  root.add(towerInst);
-
-  // 6 Entry Gate Portal Arches
-  const gatePillarGeo = new THREE.BoxGeometry(2.3, 10.0, 2.3);
-  const gateLintGeo = new THREE.BoxGeometry(16, 2.6, 3.0);
-  const gateGlowGeo = new THREE.BoxGeometry(12.2, 0.48, 3.2);
-  const gateMat = new THREE.MeshStandardMaterial({
-    color: 0x475569,
-    metalness: 0.52,
-    roughness: 0.36,
-  });
-  const gateGlowMat = new THREE.MeshStandardMaterial({
-    color: 0xf59e0b,
-    emissive: 0xf59e0b,
-    emissiveIntensity: 0.9,
-    roughness: 0.25,
-  });
-  geometries.push(gatePillarGeo, gateLintGeo, gateGlowGeo);
-  materials.push(gateMat, gateGlowMat);
-
-  for (const gate of STADIUM_GATES) {
-    const gGroup = new THREE.Group();
-    const pL = new THREE.Mesh(gatePillarGeo, gateMat);
-    pL.position.set(-6.4, 5.0, 0);
-    const pR = new THREE.Mesh(gatePillarGeo, gateMat);
-    pR.position.set(6.4, 5.0, 0);
-    const lintel = new THREE.Mesh(gateLintGeo, gateMat);
-    lintel.position.set(0, 10.2, 0);
-    const glowBar = new THREE.Mesh(gateGlowGeo, gateGlowMat);
-    glowBar.position.set(0, 10.2, 0);
-    gGroup.add(pL, pR, lintel, glowBar);
-    gGroup.position.set(gate.position.x, -0.2, gate.position.z);
-    gGroup.lookAt(0, -0.2, 0);
-    root.add(gGroup);
-  }
+  // ==========================================================================
+  // 1. PHOTOREALISTIC MOTERA / AHMEDABAD SURROUNDING URBAN COMPLEX
+  // ==========================================================================
+  const surroundings = buildMoteraSurroundings(
+    maxAnisotropy,
+    geometries,
+    materials,
+    textures
+  );
+  root.add(surroundings.group);
 
   // ==========================================================================
   // 2. CRICKET PLAYING FIELD, 22-YARD PITCH, BOUNDARY WALL, DUGOUTS & PLAYERS
   // ==========================================================================
-  const fieldGeo = new THREE.CircleGeometry(1, 80);
+  const fieldGeo = new THREE.CircleGeometry(1, 96);
   fieldGeo.rotateX(-Math.PI / 2);
   fieldGeo.scale(STADIUM_GEOMETRY.outfieldRx, 1, STADIUM_GEOMETRY.outfieldRz);
   const fieldMat = new THREE.MeshStandardMaterial({
     map: grassTex,
-    roughness: 0.84,
-    metalness: 0.02,
+    normalMap: grassNorm,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    roughness: 0.92,
+    metalness: 0.0,
   });
   geometries.push(fieldGeo);
   materials.push(fieldMat);
@@ -618,7 +920,7 @@ export function buildNarendraModiStadium(
   fieldMesh.receiveShadow = true;
   root.add(fieldMesh);
 
-  // 22-yard Motera rolled clay pitch
+  // 22-yard Motera rolled clay pitch with clay-grain normal relief
   const pitchGeo = new THREE.PlaneGeometry(
     STADIUM_GEOMETRY.pitchWidth,
     STADIUM_GEOMETRY.pitchLength + 4.4
@@ -626,8 +928,10 @@ export function buildNarendraModiStadium(
   pitchGeo.rotateX(-Math.PI / 2);
   const pitchMat = new THREE.MeshStandardMaterial({
     map: pitchTex,
-    roughness: 0.82,
-    metalness: 0.02,
+    normalMap: pitchNorm,
+    normalScale: new THREE.Vector2(0.42, 0.42),
+    roughness: 0.9,
+    metalness: 0.0,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
@@ -639,51 +943,78 @@ export function buildNarendraModiStadium(
   pitchMesh.receiveShadow = true;
   root.add(pitchMesh);
 
-  // Sleek Dark Matte Boundary Cushion Wall (matching Photo 2's dark inner oval curb!)
-  const boundaryPts: THREE.Vector3[] = [];
-  const bSegs = 88;
-  for (let i = 0; i < bSegs; i++) {
-    const a = (i / bSegs) * Math.PI * 2;
-    boundaryPts.push(
-      new THREE.Vector3(
-        Math.cos(a) * STADIUM_GEOMETRY.boundaryRx,
-        0.38,
-        Math.sin(a) * STADIUM_GEOMETRY.boundaryRz
-      )
-    );
+  // Authentic Angled Triangular Padded Cricket Boundary Cushions (Toblerones)
+  const cushionSegs = 96;
+  const cPositions: number[] = [];
+  const cUvs: number[] = [];
+  const cIndices: number[] = [];
+  for (let i = 0; i <= cushionSegs; i++) {
+    const u = i / cushionSegs;
+    const a = u * Math.PI * 2;
+    const cosA = Math.cos(a);
+    const sinA = Math.sin(a);
+    const innerRx = STADIUM_GEOMETRY.boundaryRx - 0.55;
+    const innerRz = STADIUM_GEOMETRY.boundaryRz - 0.55;
+    const outerRx = STADIUM_GEOMETRY.boundaryRx + 0.55;
+    const outerRz = STADIUM_GEOMETRY.boundaryRz + 0.55;
+    const midRx = STADIUM_GEOMETRY.boundaryRx;
+    const midRz = STADIUM_GEOMETRY.boundaryRz;
+
+    // 0: inner bottom, 1: top ridge, 2: outer bottom
+    cPositions.push(cosA * innerRx, 0.02, sinA * innerRz);
+    cUvs.push(u, 0);
+    cPositions.push(cosA * midRx, 0.62, sinA * midRz);
+    cUvs.push(u, 1);
+    cPositions.push(cosA * outerRx, 0.02, sinA * outerRz);
+    cUvs.push(u, 0);
   }
-  const boundaryGeo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(boundaryPts, true), 104, 0.36, 8, true);
+  for (let i = 0; i < cushionSegs; i++) {
+    const b = i * 3;
+    const n = (i + 1) * 3;
+    cIndices.push(b, b + 1, n + 1, b, n + 1, n);
+    cIndices.push(b + 1, b + 2, n + 2, b + 1, n + 2, n + 1);
+  }
+  const boundaryGeo = new THREE.BufferGeometry();
+  boundaryGeo.setAttribute('position', new THREE.Float32BufferAttribute(cPositions, 3));
+  boundaryGeo.setAttribute('uv', new THREE.Float32BufferAttribute(cUvs, 2));
+  boundaryGeo.setIndex(cIndices);
+  boundaryGeo.computeVertexNormals();
   const boundaryMat = new THREE.MeshStandardMaterial({
-    color: 0x0f172a,
-    roughness: 0.52,
-    metalness: 0.15,
+    map: boundaryCushionTex,
+    roughness: 0.72,
+    metalness: 0.04,
+    side: THREE.DoubleSide,
   });
   geometries.push(boundaryGeo);
   materials.push(boundaryMat);
-  root.add(new THREE.Mesh(boundaryGeo, boundaryMat));
+  const boundaryMesh = new THREE.Mesh(boundaryGeo, boundaryMat);
+  boundaryMesh.castShadow = true;
+  boundaryMesh.receiveShadow = true;
+  root.add(boundaryMesh);
 
-  // Crisp white inner boundary rope right inside the cushion wall
+  // Crisp matte-white inner boundary rope directly inside the padded cushions
+  const bSegs = 88;
   const ropePts: THREE.Vector3[] = [];
   for (let i = 0; i < bSegs; i++) {
     const a = (i / bSegs) * Math.PI * 2;
     ropePts.push(
       new THREE.Vector3(
-        Math.cos(a) * (STADIUM_GEOMETRY.boundaryRx - 1.1),
-        0.14,
-        Math.sin(a) * (STADIUM_GEOMETRY.boundaryRz - 1.1)
+        Math.cos(a) * (STADIUM_GEOMETRY.boundaryRx - 1.15),
+        0.1,
+        Math.sin(a) * (STADIUM_GEOMETRY.boundaryRz - 1.15)
       )
     );
   }
-  const ropeGeo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(ropePts, true), 96, 0.12, 6, true);
+  const ropeGeo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(ropePts, true), 96, 0.1, 6, true);
   const ropeMat = new THREE.MeshStandardMaterial({
-    color: 0xf8fafc,
-    roughness: 0.45,
+    color: 0xe8edf2,
+    roughness: 0.72,
   });
   geometries.push(ropeGeo);
   materials.push(ropeMat);
   root.add(new THREE.Mesh(ropeGeo, ropeMat));
 
-  // Perimeter LED Advertising Wall around outfield apron
+  // Perimeter LED Advertising Wall around outfield apron (calm non-glaring brightness)
   const ledWallGeo = new THREE.LatheGeometry(
     [new THREE.Vector2(1, 0), new THREE.Vector2(1, 1.38)],
     80
@@ -692,9 +1023,9 @@ export function buildNarendraModiStadium(
   const ledWallMat = new THREE.MeshStandardMaterial({
     map: ledRibbonTex,
     emissiveMap: ledRibbonTex,
-    emissive: new THREE.Color(0xffffff),
-    emissiveIntensity: 0.78,
-    roughness: 0.28,
+    emissive: new THREE.Color(0xf8fafc),
+    emissiveIntensity: 0.38,
+    roughness: 0.42,
     side: THREE.DoubleSide,
   });
   geometries.push(ledWallGeo);
@@ -773,67 +1104,150 @@ export function buildNarendraModiStadium(
   spidercamGroup.position.set(16, 22, -12);
   root.add(spidercamGroup);
 
-  // Live Match Players & Umpires
-  const striker = createCricketPlayer(0x1d4ed8, 0x1e40af, true, true, geometries, materials);
+  // Live Match Players, Umpires & Boundary Broadcast Camera Operators
+  const playerKit = createPlayerSharedKit(geometries, materials, textures);
+  const skinTones = [0xc68642, 0xb8743b, 0xd49b6a, 0x9e6338, 0xdcb089];
+
+  // Batting Team (India Royal Blue + Saffron Accent)
+  const striker = createCricketPlayer(
+    'batter-striker',
+    0x1d4ed8,
+    0xf97316,
+    0x1e3a8a,
+    skinTones[0],
+    playerKit,
+    materials
+  );
   striker.position.set(0.18, 0.035, 8.9);
   striker.rotation.y = Math.PI;
-  const nonStriker = createCricketPlayer(0x1d4ed8, 0x1e40af, true, true, geometries, materials);
+
+  const nonStriker = createCricketPlayer(
+    'batter-nonstriker',
+    0x1d4ed8,
+    0xf97316,
+    0x1e3a8a,
+    skinTones[1],
+    playerKit,
+    materials
+  );
   nonStriker.position.set(-1.35, 0.035, -8.8);
   root.add(striker, nonStriker);
 
-  const bowler = createCricketPlayer(0xfacc15, 0x15803d, false, false, geometries, materials);
-  bowler.position.set(0.9, 0.035, -16.5);
-  const keeper = createCricketPlayer(0xfacc15, 0x15803d, false, true, geometries, materials);
-  keeper.position.set(0.05, 0.035, 14.8);
+  // Bowling & Fielding Team (Canary Gold + Forest Green Accent)
+  const bowler = createCricketPlayer(
+    'bowler',
+    0xeab308,
+    0x166534,
+    0x14532d,
+    skinTones[4],
+    playerKit,
+    materials
+  );
+  bowler.position.set(0.85, 0.035, -14.8);
+
+  const keeper = createCricketPlayer(
+    'wicketkeeper',
+    0xeab308,
+    0x166534,
+    0x14532d,
+    skinTones[2],
+    playerKit,
+    materials
+  );
+  keeper.position.set(0.06, 0.035, 14.5);
   keeper.rotation.y = Math.PI;
   root.add(bowler, keeper);
 
   const fielderPositions: [number, number][] = [
-    [-19, 10],
-    [-26, -6],
-    [-16, -24],
-    [15, -24],
-    [25, -4],
-    [22, 16],
-    [-50, -32],
-    [48, -36],
-    [52, 24],
+    [-19, 10], // Cover point
+    [-26, -6], // Extra cover
+    [-16, -24], // Mid-off
+    [15, -24], // Mid-on
+    [25, -4], // Mid-wicket
+    [22, 16], // Square leg
+    [-50, -32], // Long-off boundary
+    [48, -36], // Long-on boundary
+    [52, 24], // Deep mid-wicket
   ];
-  for (const [fx, fz] of fielderPositions) {
-    const f = createCricketPlayer(0xfacc15, 0x15803d, false, false, geometries, materials);
-    f.position.set(fx, 0.02, fz);
-    f.lookAt(0, 0.02, 8.5);
+  fielderPositions.forEach(([fx, fz], idx) => {
+    const f = createCricketPlayer(
+      'fielder',
+      0xeab308,
+      0x166534,
+      0x14532d,
+      skinTones[idx % skinTones.length],
+      playerKit,
+      materials
+    );
+    f.position.set(fx, 0.01, fz);
+    f.lookAt(0, 0.01, 8.5);
     root.add(f);
-  }
+  });
 
-  const umpireBowler = createCricketPlayer(0xf97316, 0x0f172a, false, false, geometries, materials);
+  // Match Officials (ICC Orange Shirt + Charcoal Trousers + Classic White Sun Hat)
+  const umpireBowler = createCricketPlayer(
+    'umpire',
+    0xea580c,
+    0x1e293b,
+    0x0f172a,
+    skinTones[3],
+    playerKit,
+    materials
+  );
   umpireBowler.position.set(0, 0.035, -11.9);
-  const umpireSquare = createCricketPlayer(0xf97316, 0x0f172a, false, false, geometries, materials);
-  umpireSquare.position.set(17.5, 0.02, 8.9);
-  umpireSquare.lookAt(0, 0.02, 8.9);
+
+  const umpireSquare = createCricketPlayer(
+    'umpire',
+    0xea580c,
+    0x1e293b,
+    0x0f172a,
+    skinTones[2],
+    playerKit,
+    materials
+  );
+  umpireSquare.position.set(17.5, 0.01, 8.9);
+  umpireSquare.lookAt(0, 0.01, 8.9);
   root.add(umpireBowler, umpireSquare);
+
+  // 4 Boundary Broadcast Camera Operators stationed outside the boundary cushions
+  const camAngles = [0.35, 1.85, -1.25, -2.75];
+  for (const ang of camAngles) {
+    const camOp = createBroadcastCameraman(playerKit, geometries, materials);
+    camOp.position.set(
+      Math.cos(ang) * (STADIUM_GEOMETRY.boundaryRx + 2.4),
+      0.01,
+      Math.sin(ang) * (STADIUM_GEOMETRY.boundaryRz + 2.4)
+    );
+    camOp.lookAt(0, 0.8, 0);
+    root.add(camOp);
+  }
 
   // ==========================================================================
   // 3. TWO-TIER ARCHITECTURAL BOWL, CANTILEVER SOFFIT OVERHANG & SUITES
   // ==========================================================================
   const bowlConcreteMat = new THREE.MeshStandardMaterial({
     map: concreteTex,
-    color: 0x3b3836,
+    normalMap: concreteNorm,
+    normalScale: new THREE.Vector2(0.35, 0.35),
+    color: 0x4b4642,
     roughness: 0.78,
     metalness: 0.1,
   });
   const clubConcreteMat = new THREE.MeshStandardMaterial({
     map: concreteTex,
-    color: 0x45413e,
+    normalMap: concreteNorm,
+    normalScale: new THREE.Vector2(0.3, 0.3),
+    color: 0x57524c,
     roughness: 0.65,
     metalness: 0.18,
   });
   const glassRailMat = new THREE.MeshPhysicalMaterial({
     color: 0xdbeafe,
-    roughness: 0.1,
-    metalness: 0.1,
+    roughness: 0.08,
+    metalness: 0.12,
+    clearcoat: 1.0,
     transparent: true,
-    opacity: 0.34,
+    opacity: 0.36,
   });
   materials.push(bowlConcreteMat, clubConcreteMat, glassRailMat);
 
@@ -928,13 +1342,65 @@ export function buildNarendraModiStadium(
     standHitMeshes.push(hitMesh);
   }
 
-  // AUTHENTIC UPPER-DECK CONCRETE CANTILEVER SOFFIT & BEAMS OVER LOWER BACK ROWS (Matches Photo 2!)
+  // AUTHENTIC NORTH & SOUTH PRESIDENTIAL VIP TERRACE DECKS + EAST/WEST PLAYER TUNNEL CUTOUTS (Matches aerial photo!)
+  const vipDeckGeo = new THREE.BoxGeometry(20, 1.4, 15.5);
+  const vipDeckMat = new THREE.MeshStandardMaterial({
+    map: concreteTex,
+    normalMap: concreteNorm,
+    color: 0xd9be8c,
+    roughness: 0.72,
+    metalness: 0.08,
+  });
+  const tunnelGeo = new THREE.BoxGeometry(15, 5.2, 6.8);
+  const tunnelMat = new THREE.MeshStandardMaterial({
+    color: 0x0b0f17,
+    roughness: 0.92,
+    metalness: 0.05,
+  });
+  geometries.push(vipDeckGeo, tunnelGeo);
+  materials.push(vipDeckMat, tunnelMat);
+
+  const northVipDeck = new THREE.Mesh(vipDeckGeo, vipDeckMat);
+  northVipDeck.position.set(0, 3.3, -89.5);
+  northVipDeck.receiveShadow = true;
+  const southVipDeck = new THREE.Mesh(vipDeckGeo, vipDeckMat);
+  southVipDeck.position.set(0, 3.3, 89.5);
+  southVipDeck.receiveShadow = true;
+
+  const westTunnel = new THREE.Mesh(tunnelGeo, tunnelMat);
+  westTunnel.position.set(-85.5, 2.9, 0);
+  const eastTunnel = new THREE.Mesh(tunnelGeo, tunnelMat);
+  eastTunnel.position.set(85.5, 2.9, 0);
+  root.add(northVipDeck, southVipDeck, westTunnel, eastTunnel);
+
+  // Iconic Bold Golden "G C A" Signage Panel on South Upper Navy Stand (Matches attached aerial photo!)
+  const gcaBannerGeo = new THREE.PlaneGeometry(34, 8.6);
+  const gcaBannerMat = new THREE.MeshStandardMaterial({
+    map: gcaSignTex,
+    emissiveMap: gcaSignTex,
+    emissive: new THREE.Color(0xfbbf24),
+    emissiveIntensity: 0.18,
+    roughness: 0.45,
+    metalness: 0.15,
+    side: THREE.DoubleSide,
+  });
+  geometries.push(gcaBannerGeo);
+  materials.push(gcaBannerMat);
+  const gcaBanner = new THREE.Mesh(gcaBannerGeo, gcaBannerMat);
+  gcaBanner.position.set(0, 29.8, STADIUM_GEOMETRY.upperOuterRz - 6.5);
+  gcaBanner.rotation.x = -Math.PI * 0.34;
+  gcaBanner.rotation.y = Math.PI;
+  root.add(gcaBanner);
+
+  // AUTHENTIC UPPER-DECK CONCRETE CANTILEVER SOFFIT & BEAMS OVER LOWER BACK ROWS
   const soffitGeo = new THREE.RingGeometry(1, 1.13, 72);
   soffitGeo.rotateX(Math.PI / 2); // face downward
   soffitGeo.scale(STADIUM_GEOMETRY.lowerOuterRx - 4.2, 1, STADIUM_GEOMETRY.lowerOuterRz - 4.2);
   const soffitMat = new THREE.MeshStandardMaterial({
     map: concreteTex,
-    color: 0x3a2e28, // Warm shadowed structural concrete underside matching Photo 2!
+    normalMap: concreteNorm,
+    normalScale: new THREE.Vector2(0.4, 0.4),
+    color: 0x3f332c,
     roughness: 0.88,
     metalness: 0.08,
     side: THREE.DoubleSide,
@@ -1020,10 +1486,10 @@ export function buildNarendraModiStadium(
   const hospitalityMat = new THREE.MeshStandardMaterial({
     map: hospitalityTex,
     emissiveMap: hospitalityTex,
-    emissive: new THREE.Color(0xfffbeb),
-    emissiveIntensity: 0.85,
-    roughness: 0.18,
-    metalness: 0.5,
+    emissive: new THREE.Color(0xfef3c7),
+    emissiveIntensity: 0.52,
+    roughness: 0.26,
+    metalness: 0.45,
     side: THREE.DoubleSide,
   });
   geometries.push(midFasciaGeo);
@@ -1123,49 +1589,84 @@ export function buildNarendraModiStadium(
   // ==========================================================================
   // 4. LUMINOUS WHITE PTFE ROOF, OUTER SPACE-FRAME RING TRUSS & LED RING
   // ==========================================================================
-  const steelArchMat = new THREE.MeshStandardMaterial({
+  const steelArchMat = new THREE.MeshPhysicalMaterial({
     color: 0xe2e8f0,
-    roughness: 0.26,
-    metalness: 0.78,
+    roughness: 0.24,
+    metalness: 0.82,
+    clearcoat: 0.25,
   });
-  const roofCanopyMat = new THREE.MeshStandardMaterial({
+  const roofCanopyMat = new THREE.MeshPhysicalMaterial({
     map: ptfeCanopyTex,
-    color: 0xffffff,
-    emissive: new THREE.Color(0xe2e8f0),
-    emissiveIntensity: 0.24,
-    roughness: 0.45,
-    metalness: 0.08,
+    normalMap: ptfeCanopyNorm,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    color: 0xeef2f6,
+    emissive: new THREE.Color(0xcbd5e1),
+    emissiveIntensity: 0.06,
+    roughness: 0.58,
+    metalness: 0.03,
+    sheen: 0.22,
+    sheenRoughness: 0.72,
+    sheenColor: new THREE.Color(0xe2e8f0),
     side: THREE.DoubleSide,
   });
   const ledRingMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    emissive: new THREE.Color(0xecfccb), // Crisp halide-LED greenish-white stadium brilliance (Photo 1!)
-    emissiveIntensity: 2.8,
-    roughness: 0.12,
+    color: 0xfaf7ee,
+    emissive: new THREE.Color(0xf5eed8),
+    emissiveIntensity: 0.92,
+    roughness: 0.28,
   });
-  materials.push(steelArchMat, roofCanopyMat, ledRingMat);
+  const podHousingMat = new THREE.MeshStandardMaterial({
+    color: 0x1e293b,
+    metalness: 0.78,
+    roughness: 0.28,
+  });
+  materials.push(steelArchMat, roofCanopyMat, ledRingMat, podHousingMat);
 
-  // 48 Crisp Structural Radial Roof Ribs (matches Photo 1!)
+  // 48 Exterior Tapered Architectural Flying-Buttress Columns anchoring the Compression Ring
+  const buttressGeo = new THREE.CylinderGeometry(0.65, 1.35, 39.2, 8);
+  buttressGeo.translate(0, 19.6, 0);
+  const buttressMat = new THREE.MeshStandardMaterial({
+    map: concreteTex,
+    normalMap: concreteNorm,
+    color: 0xcbd2da,
+    roughness: 0.62,
+    metalness: 0.16,
+  });
+  geometries.push(buttressGeo);
+  materials.push(buttressMat);
   const ribCount = 48;
+  const buttressInst = new THREE.InstancedMesh(buttressGeo, buttressMat, ribCount);
+  buttressInst.castShadow = true;
+  buttressInst.receiveShadow = true;
   for (let i = 0; i < ribCount; i++) {
     const theta = (i / ribCount) * Math.PI * 2;
     const cosT = Math.cos(theta);
     const sinT = Math.sin(theta);
 
+    dummy.position.set(cosT * 133.5, -0.25, sinT * 137.5);
+    dummy.lookAt(0, 12, 0);
+    dummy.rotateX(-0.08);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    buttressInst.setMatrixAt(i, dummy.matrix);
+
     const curve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(cosT * 128, 0, sinT * 132),
-      new THREE.Vector3(cosT * 130.5, 25, sinT * 134.5),
-      new THREE.Vector3(cosT * 124, 38.5, sinT * 128),
+      new THREE.Vector3(cosT * 129, 0, sinT * 133),
+      new THREE.Vector3(cosT * 131.2, 25, sinT * 135.2),
+      new THREE.Vector3(cosT * 124, 38.8, sinT * 128),
       new THREE.Vector3(
         cosT * STADIUM_GEOMETRY.roofInnerRx,
         STADIUM_GEOMETRY.roofHeightY,
         sinT * STADIUM_GEOMETRY.roofInnerRz
       ),
     ]);
-    const ribGeo = new THREE.TubeGeometry(curve, 14, 0.45, 6, false);
+    const ribGeo = new THREE.TubeGeometry(curve, 14, 0.46, 6, false);
     geometries.push(ribGeo);
     root.add(new THREE.Mesh(ribGeo, steelArchMat));
   }
+  buttressInst.instanceMatrix.needsUpdate = true;
+  buttressInst.computeBoundingSphere();
+  root.add(buttressInst);
 
   // Exposed Outer Circular Tubular Steel Space-Frame Compression Ring Truss (Photo 1!)
   const trussTopPts: THREE.Vector3[] = [];
@@ -1273,12 +1774,15 @@ export function buildNarendraModiStadium(
   roofGeo.setIndex(roofIndices);
   roofGeo.computeVertexNormals();
   geometries.push(roofGeo);
-  root.add(new THREE.Mesh(roofGeo, roofCanopyMat));
+  const roofMesh = new THREE.Mesh(roofGeo, roofCanopyMat);
+  roofMesh.castShadow = true;
+  roofMesh.receiveShadow = true;
+  root.add(roofMesh);
 
-  // Signature Integrated 360° LED Floodlight Ring + 96 Lamp Pods
+  // Signature Integrated 360° LED Floodlight Ring + 96 Metallic Armature Housings & Optical Lenses
   const ledRingPts: THREE.Vector3[] = [];
-  for (let i = 0; i < 64; i++) {
-    const a = (i / 64) * Math.PI * 2;
+  for (let i = 0; i < 72; i++) {
+    const a = (i / 72) * Math.PI * 2;
     ledRingPts.push(
       new THREE.Vector3(
         Math.cos(a) * (STADIUM_GEOMETRY.roofInnerRx - 0.5),
@@ -1287,29 +1791,35 @@ export function buildNarendraModiStadium(
       )
     );
   }
-  const ledRingGeo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(ledRingPts, true), 72, 0.55, 8, true);
+  const ledRingGeo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(ledRingPts, true), 80, 0.55, 8, true);
   geometries.push(ledRingGeo);
   root.add(new THREE.Mesh(ledRingGeo, ledRingMat));
 
   const podCount = 96;
-  const podGeo = new THREE.BoxGeometry(1.9, 0.85, 0.9);
-  const podInst = new THREE.InstancedMesh(podGeo, ledRingMat, podCount);
-  geometries.push(podGeo);
+  const podHousingGeo = new THREE.BoxGeometry(2.35, 1.15, 0.95);
+  const podLensGeo = new THREE.BoxGeometry(2.0, 0.78, 0.25);
+  podLensGeo.translate(0, 0, 0.46);
+  const podHousingInst = new THREE.InstancedMesh(podHousingGeo, podHousingMat, podCount);
+  const podInst = new THREE.InstancedMesh(podLensGeo, ledRingMat, podCount);
+  geometries.push(podHousingGeo, podLensGeo);
   for (let i = 0; i < podCount; i++) {
     const a = (i / podCount) * Math.PI * 2;
     dummy.position.set(
-      Math.cos(a) * (STADIUM_GEOMETRY.roofInnerRx - 1.15),
-      STADIUM_GEOMETRY.roofHeightY - 1.25,
-      Math.sin(a) * (STADIUM_GEOMETRY.roofInnerRz - 1.15)
+      Math.cos(a) * (STADIUM_GEOMETRY.roofInnerRx - 1.25),
+      STADIUM_GEOMETRY.roofHeightY - 1.32,
+      Math.sin(a) * (STADIUM_GEOMETRY.roofInnerRz - 1.25)
     );
     dummy.lookAt(0, 1.0, 0);
     dummy.scale.set(1, 1, 1);
     dummy.updateMatrix();
+    podHousingInst.setMatrixAt(i, dummy.matrix);
     podInst.setMatrixAt(i, dummy.matrix);
   }
+  podHousingInst.instanceMatrix.needsUpdate = true;
   podInst.instanceMatrix.needsUpdate = true;
+  podHousingInst.computeBoundingSphere();
   podInst.computeBoundingSphere();
-  root.add(podInst);
+  root.add(podHousingInst, podInst);
 
   // Subtle Volumetric Floodlight Light Shafts
   const volumetricBeamsGroup = new THREE.Group();
@@ -1317,9 +1827,9 @@ export function buildNarendraModiStadium(
   beamGeo.translate(0, -29, 0);
   beamGeo.rotateX(-Math.PI / 2);
   const beamMat = new THREE.MeshBasicMaterial({
-    color: 0xe6ffd9,
+    color: 0xf5f0de,
     transparent: true,
-    opacity: 0.032,
+    opacity: 0.008,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
     side: THREE.DoubleSide,
@@ -1339,10 +1849,11 @@ export function buildNarendraModiStadium(
     beam.lookAt(Math.cos(a) * 18, 0, Math.sin(a) * 18);
     volumetricBeamsGroup.add(beam);
   }
+  volumetricBeamsGroup.visible = false;
   root.add(volumetricBeamsGroup);
 
-  // Night Floodlight Atmospheric Motes
-  const moteCount = 150;
+  // Subtle Night Stadium Air Motes
+  const moteCount = 120;
   const motePositions = new Float32Array(moteCount * 3);
   for (let i = 0; i < moteCount; i++) {
     const a = (i / moteCount) * Math.PI * 2 * 5;
@@ -1355,9 +1866,9 @@ export function buildNarendraModiStadium(
   moteGeo.setAttribute('position', new THREE.BufferAttribute(motePositions, 3));
   const moteMat = new THREE.PointsMaterial({
     color: 0xfef3c7,
-    size: 0.42,
+    size: 0.26,
     transparent: true,
-    opacity: 0.38,
+    opacity: 0.14,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
@@ -1366,14 +1877,14 @@ export function buildNarendraModiStadium(
   const nightMotes = new THREE.Points(moteGeo, moteMat);
   root.add(nightMotes);
 
-  // Two Giant HD Scoreboards mounted on North & South upper fascias (matching Photo 2!)
+  // Two Giant HD Scoreboards mounted on North & South upper fascias (balanced brightness)
   const scoreboardScreens: THREE.Mesh[] = [];
   const sbMat = new THREE.MeshStandardMaterial({
     map: scoreboardTex,
     emissiveMap: scoreboardTex,
-    emissive: new THREE.Color(0xffffff),
-    emissiveIntensity: 1.0,
-    roughness: 0.22,
+    emissive: new THREE.Color(0xf8fafc),
+    emissiveIntensity: 0.62,
+    roughness: 0.34,
   });
   const sbCasingMat = new THREE.MeshStandardMaterial({
     color: 0x0b1322,
@@ -1409,16 +1920,18 @@ export function buildNarendraModiStadium(
   // 5. 2,400 AUTHENTIC CONTOURED 3D INSTANCED SEATS (ORANGE + CHEVRON MOSAIC!)
   // ==========================================================================
   const seatGeo = createContouredSeatGeometry();
-  const seatMat = new THREE.MeshStandardMaterial({
+  const seatMat = new THREE.MeshPhysicalMaterial({
     color: 0xffffff,
-    roughness: 0.32,
-    metalness: 0.12,
+    roughness: 0.56,
+    metalness: 0.04,
+    clearcoat: 0.08,
+    clearcoatRoughness: 0.65,
   });
   geometries.push(seatGeo);
   materials.push(seatMat);
 
   const seatInstancedMesh = new THREE.InstancedMesh(seatGeo, seatMat, seats.length);
-  seatInstancedMesh.castShadow = false;
+  seatInstancedMesh.castShadow = true;
   seatInstancedMesh.receiveShadow = true;
 
   const seatDummy = new THREE.Object3D();
@@ -1475,6 +1988,7 @@ export function buildNarendraModiStadium(
     spidercamGroup,
     scoreboardScreens,
     selectedBeacon,
+    surroundings,
     disposables: { geometries, materials, textures },
   };
 }
