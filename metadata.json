@@ -1,0 +1,6 @@
+{
+  "name": "Motera 3D — Narendra Modi Stadium Booking",
+  "description": "Interactive 3D WebGL cricket stadium seat map, first-person seat-view simulator, DSA seat optimization engine, and QR digital ticket booking system for Narendra Modi Stadium, Ahmedabad.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

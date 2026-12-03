@@ -1,0 +1,829 @@
+import { useEffect, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { STADIUM_STANDS, STAND_MAP } from '../data/stadiumData';
+import {
+  buildNarendraModiStadium,
+  getStandOverviewCameraPose,
+  getStandWorldCenter,
+  writeRealMoteraSeatColor,
+  type BuiltStadiumHandles,
+} from '../scene/stadiumBuilder';
+import { createScoreboardTexture, createSkyDomeTexture } from '../scene/textures';
+import type { CameraMode, LightingPreset, SeatNode } from '../types/stadium';
+
+interface StadiumViewportProps {
+  seats: SeatNode[];
+  matchShortTitle: string;
+  cameraMode: CameraMode;
+  activeStandId: string | null;
+  selectedSeatIds: string[];
+  recommendedSeatIds: string[];
+  focusedSeatId: string | null;
+  lightingPreset: LightingPreset;
+  onSelectStand: (standId: string) => void;
+  onToggleSeat: (seatId: string) => void;
+  onHoverStand: (standId: string | null) => void;
+  onHoverSeat: (seat: SeatNode | null) => void;
+  onEnterSeatView: (seatId: string) => void;
+}
+
+// Reusable scratch math objects (zero GC in render loop)
+const _tmpColor = new THREE.Color();
+const _desiredPos = new THREE.Vector3();
+const _desiredTarget = new THREE.Vector3();
+const _seatLookDir = new THREE.Vector3();
+const _seatRight = new THREE.Vector3();
+const _upVec = new THREE.Vector3(0, 1, 0);
+const _projVec = new THREE.Vector3();
+
+const COLOR_SELECTED = new THREE.Color('#10b981');
+const COLOR_RECOMMENDED = new THREE.Color('#38bdf8');
+const COLOR_HOVERED = new THREE.Color('#ffffff');
+const COLOR_DARKEN = new THREE.Color('#0c121e');
+
+function detectSoftwareWebGL(): boolean {
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param) ?? '');
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return true;
+  }
+}
+
+export default function StadiumViewport({
+  seats,
+  matchShortTitle,
+  cameraMode,
+  activeStandId,
+  selectedSeatIds,
+  recommendedSeatIds,
+  focusedSeatId,
+  lightingPreset,
+  onSelectStand,
+  onToggleSeat,
+  onHoverStand,
+  onHoverSeat,
+  onEnterSeatView,
+}: StadiumViewportProps) {
+  const mountRef = useRef<HTMLDivElement | null>(null);
+  const pinRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [contextLost, setContextLost] = useState(false);
+
+  const stateRef = useRef({
+    seats,
+    cameraMode,
+    activeStandId,
+    selectedSeatIds,
+    recommendedSeatIds,
+    focusedSeatId,
+    lightingPreset,
+    onSelectStand,
+    onToggleSeat,
+    onHoverStand,
+    onHoverSeat,
+    onEnterSeatView,
+  });
+
+  stateRef.current = {
+    seats,
+    cameraMode,
+    activeStandId,
+    selectedSeatIds,
+    recommendedSeatIds,
+    focusedSeatId,
+    lightingPreset,
+    onSelectStand,
+    onToggleSeat,
+    onHoverStand,
+    onHoverSeat,
+    onEnterSeatView,
+  };
+
+  const sceneApiRef = useRef<{
+    updateSeatColors: () => void;
+    applyLighting: (preset: LightingPreset) => void;
+    triggerCameraTransition: () => void;
+    updateScoreboard: (shortTitle: string) => void;
+  } | null>(null);
+
+  useEffect(() => {
+    const container = mountRef.current;
+    if (!container) return;
+
+    const isSoftwareGl = detectSoftwareWebGL();
+    const width = container.clientWidth || window.innerWidth;
+    const height = container.clientHeight || window.innerHeight;
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2('#070d17', 0.00115);
+
+    const camera = new THREE.PerspectiveCamera(48, width / height, 0.4, 1250);
+    camera.position.set(172, 108, 172);
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: !isSoftwareGl,
+      powerPreference: 'high-performance',
+    });
+    renderer.setSize(width, height);
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.16;
+    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // Enable clean touch gestures on mobile/tablet without native page scroll interference
+    renderer.domElement.style.touchAction = 'none';
+    container.appendChild(renderer.domElement);
+
+    const skyTextures: Record<LightingPreset, THREE.CanvasTexture> = {
+      floodlights: createSkyDomeTexture('floodlights'),
+      twilight: createSkyDomeTexture('twilight'),
+      daylight: createSkyDomeTexture('daylight'),
+    };
+    scene.background = skyTextures.floodlights;
+
+    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+    const envRT = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
+    scene.environment = envRT.texture;
+    pmremGenerator.dispose();
+
+    // Multi-point realistic broadcast stadium lighting rig
+    const hemiLight = new THREE.HemisphereLight(0xbfe0ff, 0x263520, 0.85);
+    scene.add(hemiLight);
+
+    const keyLight = new THREE.DirectionalLight(0xfffbeb, 2.15);
+    keyLight.position.set(85, 145, 75);
+    keyLight.castShadow = !isSoftwareGl;
+    keyLight.shadow.mapSize.width = 2048;
+    keyLight.shadow.mapSize.height = 2048;
+    keyLight.shadow.camera.near = 10;
+    keyLight.shadow.camera.far = 400;
+    const d = 152;
+    keyLight.shadow.camera.left = -d;
+    keyLight.shadow.camera.right = d;
+    keyLight.shadow.camera.top = d;
+    keyLight.shadow.camera.bottom = -d;
+    keyLight.shadow.bias = -0.0005;
+    keyLight.shadow.normalBias = 0.03;
+    scene.add(keyLight);
+
+    const rimLight = new THREE.DirectionalLight(0x93c5fd, 0.92);
+    rimLight.position.set(-95, 82, -85);
+    scene.add(rimLight);
+
+    const pitchGlowLight = new THREE.PointLight(0xf7fee7, 3.0, 260, 0.42);
+    pitchGlowLight.position.set(0, 58, 0);
+    scene.add(pitchGlowLight);
+
+    const warmBowlFill = new THREE.PointLight(0xfde68a, 1.3, 230, 0.58);
+    warmBowlFill.position.set(0, 26, 0);
+    scene.add(warmBowlFill);
+
+    const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
+    const stadium: BuiltStadiumHandles = buildNarendraModiStadium(
+      stateRef.current.seats,
+      matchShortTitle,
+      maxAnisotropy
+    );
+    scene.add(stadium.root);
+
+    // Precompute 3D world centers for all 12 stand floating interactive hotspots
+    const standWorldCenters = STADIUM_STANDS.map((s) => ({
+      id: s.id,
+      pos: getStandWorldCenter(s),
+    }));
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = !isSoftwareGl;
+    controls.dampingFactor = 0.06;
+    controls.maxPolarAngle = Math.PI * 0.475;
+    controls.minPolarAngle = 0.14;
+    controls.minDistance = 22;
+    controls.maxDistance = 340;
+    controls.target.set(0, 8, 0);
+
+    let isTransitioning = true;
+    let arrivalAngle = 0.72;
+    let seatYawOffset = 0;
+    let seatPitchOffset = 0;
+    let isDraggingSeatLook = false;
+    let dragStartX = 0;
+    let dragStartY = 0;
+    let pointerDownX = 0;
+    let pointerDownY = 0;
+    let hoveredSeatInstance: number | null = null;
+    let hoveredStandId: string | null = null;
+
+    const targetCamPos = new THREE.Vector3(148, 118, 148);
+    const targetLookAt = new THREE.Vector3(0, 6, 0);
+    let desiredFov = 48;
+
+    const applyLighting = (preset: LightingPreset) => {
+      scene.background = skyTextures[preset];
+
+      if (preset === 'daylight') {
+        scene.fog = new THREE.FogExp2('#bad6ee', 0.00075);
+        hemiLight.color.setHex(0xf0f9ff);
+        hemiLight.groundColor.setHex(0x3a4d2c);
+        hemiLight.intensity = 1.25;
+        keyLight.color.setHex(0xfffbeb);
+        keyLight.intensity = 2.65;
+        keyLight.position.set(115, 155, 60);
+        rimLight.color.setHex(0xbfdbfe);
+        rimLight.intensity = 0.72;
+        pitchGlowLight.intensity = 0.35;
+        warmBowlFill.intensity = 0.35;
+        stadium.ledRingMat.emissiveIntensity = 0.35;
+        stadium.hospitalityMat.emissiveIntensity = 0.25;
+        stadium.roofCanopyMat.emissiveIntensity = 0.06;
+        stadium.volumetricBeamsGroup.visible = false;
+        stadium.nightMotes.visible = false;
+        renderer.toneMappingExposure = 1.1;
+      } else if (preset === 'twilight') {
+        scene.fog = new THREE.FogExp2('#1d192b', 0.00105);
+        hemiLight.color.setHex(0xfdba74);
+        hemiLight.groundColor.setHex(0x28231e);
+        hemiLight.intensity = 0.92;
+        keyLight.color.setHex(0xfb923c);
+        keyLight.intensity = 2.2;
+        keyLight.position.set(-145, 48, 42);
+        rimLight.color.setHex(0x93c5fd);
+        rimLight.intensity = 0.95;
+        pitchGlowLight.intensity = 2.4;
+        warmBowlFill.intensity = 1.1;
+        stadium.ledRingMat.emissiveIntensity = 2.3;
+        stadium.hospitalityMat.emissiveIntensity = 0.85;
+        stadium.roofCanopyMat.emissive.setHex(0xfde68a);
+        stadium.roofCanopyMat.emissiveIntensity = 0.22;
+        stadium.volumetricBeamsGroup.visible = true;
+        stadium.nightMotes.visible = true;
+        renderer.toneMappingExposure = 1.15;
+      } else {
+        scene.fog = new THREE.FogExp2('#090f1b', 0.0011);
+        hemiLight.color.setHex(0xbfe0ff);
+        hemiLight.groundColor.setHex(0x1f2d1b);
+        hemiLight.intensity = 0.82;
+        keyLight.color.setHex(0xf8fafc);
+        keyLight.intensity = 2.05;
+        keyLight.position.set(72, 140, 82);
+        rimLight.color.setHex(0x60a5fa);
+        rimLight.intensity = 0.95;
+        pitchGlowLight.intensity = 3.2;
+        warmBowlFill.intensity = 1.35;
+        stadium.ledRingMat.emissiveIntensity = 2.9;
+        stadium.hospitalityMat.emissiveIntensity = 0.95;
+        stadium.roofCanopyMat.emissive.setHex(0xe2e8f0);
+        stadium.roofCanopyMat.emissiveIntensity = 0.26;
+        stadium.volumetricBeamsGroup.visible = true;
+        stadium.nightMotes.visible = true;
+        renderer.toneMappingExposure = 1.18;
+      }
+    };
+
+    const updateSeatColors = () => {
+      const {
+        seats: currSeats,
+        activeStandId: currStand,
+        selectedSeatIds: currSelected,
+        recommendedSeatIds: currRecommended,
+        focusedSeatId: currFocused,
+        cameraMode: currMode,
+      } = stateRef.current;
+
+      const selectedSet = new Set(currSelected);
+      const recSet = new Set(currRecommended);
+
+      for (let i = 0; i < currSeats.length; i++) {
+        const s = currSeats[i];
+        const isInActiveStand =
+          !currStand ||
+          s.standId === currStand ||
+          currMode === 'overview' ||
+          currMode === 'arrival' ||
+          currMode === 'seat-view';
+
+        if (hoveredSeatInstance === i && s.status !== 'booked') {
+          _tmpColor.copy(COLOR_HOVERED);
+        } else if (selectedSet.has(s.id)) {
+          _tmpColor.copy(COLOR_SELECTED);
+        } else if (recSet.has(s.id) && s.status === 'available') {
+          _tmpColor.copy(COLOR_RECOMMENDED);
+        } else {
+          // Authentic Narendra Modi Stadium Saffron-Orange Lower + Navy/Orange/Gold Chevron Upper Mosaic!
+          writeRealMoteraSeatColor(s, _tmpColor);
+
+          if (s.status === 'booked') {
+            // Subtle darker tone for reserved seats in Stand mode, while preserving real mosaic look in Aerial/Seat View!
+            if (currMode === 'stand' && s.standId === currStand) {
+              _tmpColor.lerp(COLOR_DARKEN, 0.72);
+            } else {
+              _tmpColor.lerp(COLOR_DARKEN, 0.26);
+            }
+          } else if (!isInActiveStand) {
+            _tmpColor.lerp(COLOR_DARKEN, 0.45);
+          }
+        }
+        stadium.seatInstancedMesh.setColorAt(i, _tmpColor);
+      }
+      if (stadium.seatInstancedMesh.instanceColor) {
+        stadium.seatInstancedMesh.instanceColor.needsUpdate = true;
+      }
+
+      stadium.standHighlightRings.forEach((mesh, standId) => {
+        const mat = mesh.material as THREE.MeshStandardMaterial;
+        if (standId === currStand && currMode === 'stand') {
+          mat.emissiveIntensity = 1.9;
+        } else if (standId === hoveredStandId) {
+          mat.emissiveIntensity = 1.65;
+        } else {
+          mat.emissiveIntensity = 0.22;
+        }
+      });
+
+      const beaconTargetId = currFocused ?? currSelected[currSelected.length - 1] ?? null;
+      if (beaconTargetId && currMode !== 'seat-view') {
+        const seatObj = currSeats.find((s) => s.id === beaconTargetId);
+        if (seatObj) {
+          stadium.selectedBeacon.position.set(
+            seatObj.position.x,
+            seatObj.position.y + 0.5,
+            seatObj.position.z
+          );
+          stadium.selectedBeacon.visible = true;
+        } else {
+          stadium.selectedBeacon.visible = false;
+        }
+      } else {
+        stadium.selectedBeacon.visible = false;
+      }
+    };
+
+    const triggerCameraTransition = () => {
+      const {
+        cameraMode: mode,
+        activeStandId: standId,
+        focusedSeatId: focusId,
+        selectedSeatIds: selIds,
+        seats: currSeats,
+      } = stateRef.current;
+
+      if (mode === 'overview') {
+        controls.enabled = true;
+        controls.minDistance = 42;
+        controls.maxDistance = 325;
+        targetCamPos.set(142, 118, 146);
+        targetLookAt.set(0, 6, 0);
+        desiredFov = 46;
+        isTransitioning = true;
+      } else if (mode === 'stand' && standId) {
+        const stand = STAND_MAP[standId];
+        if (stand) {
+          controls.enabled = true;
+          controls.minDistance = 14;
+          controls.maxDistance = 180;
+          const pose = getStandOverviewCameraPose(stand);
+          targetCamPos.copy(pose.position);
+          targetLookAt.copy(pose.target);
+          desiredFov = 44;
+          isTransitioning = true;
+        }
+      } else if (mode === 'seat-view') {
+        const targetSeatId = focusId ?? selIds[selIds.length - 1] ?? null;
+        const seatObj =
+          currSeats.find((s) => s.id === targetSeatId) ??
+          currSeats.find((s) => s.standId === standId && s.rowIndex === 5 && s.seatNumber === 10) ??
+          currSeats[0];
+
+        if (seatObj) {
+          controls.enabled = false;
+          seatYawOffset = 0;
+          seatPitchOffset = 0;
+          targetCamPos.set(seatObj.eyePosition.x, seatObj.eyePosition.y, seatObj.eyePosition.z);
+          targetLookAt.set(seatObj.lookTarget.x, seatObj.lookTarget.y, seatObj.lookTarget.z);
+          desiredFov = 60; // Authentic wide stadium human eye sightline matching Photo 2!
+          isTransitioning = true;
+        }
+      } else if (mode === 'arrival') {
+        controls.enabled = false;
+        desiredFov = 48;
+        isTransitioning = false;
+      }
+    };
+
+    const updateScoreboard = (shortTitle: string) => {
+      const newTex = createScoreboardTexture(shortTitle, maxAnisotropy);
+      stadium.disposables.textures.push(newTex);
+      for (const screen of stadium.scoreboardScreens) {
+        const mat = screen.material as THREE.MeshStandardMaterial;
+        mat.map = newTex;
+        mat.emissiveMap = newTex;
+        mat.needsUpdate = true;
+      }
+    };
+
+    sceneApiRef.current = {
+      updateSeatColors,
+      applyLighting,
+      triggerCameraTransition,
+      updateScoreboard,
+    };
+
+    applyLighting(stateRef.current.lightingPreset);
+    updateSeatColors();
+    triggerCameraTransition();
+
+    const onControlsStart = () => {
+      if (stateRef.current.cameraMode === 'overview' || stateRef.current.cameraMode === 'stand') {
+        isTransitioning = false;
+      }
+    };
+    controls.addEventListener('start', onControlsStart);
+
+    const raycaster = new THREE.Raycaster();
+    const pointerNdc = new THREE.Vector2();
+    let lastHoverTime = 0;
+
+    const updatePointer = (ev: PointerEvent) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointerNdc.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+      pointerNdc.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+    };
+
+    const handlePointerDown = (ev: PointerEvent) => {
+      pointerDownX = ev.clientX;
+      pointerDownY = ev.clientY;
+      if (stateRef.current.cameraMode === 'seat-view') {
+        isDraggingSeatLook = true;
+        dragStartX = ev.clientX;
+        dragStartY = ev.clientY;
+        renderer.domElement.style.cursor = 'grabbing';
+      }
+    };
+
+    const handlePointerMove = (ev: PointerEvent) => {
+      if (stateRef.current.cameraMode === 'seat-view') {
+        if (isDraggingSeatLook) {
+          const dx = ev.clientX - dragStartX;
+          const dy = ev.clientY - dragStartY;
+          dragStartX = ev.clientX;
+          dragStartY = ev.clientY;
+          seatYawOffset = THREE.MathUtils.clamp(seatYawOffset - dx * 0.0044, -1.35, 1.35);
+          seatPitchOffset = THREE.MathUtils.clamp(seatPitchOffset - dy * 0.0034, -0.45, 0.58);
+        } else {
+          renderer.domElement.style.cursor = 'grab';
+        }
+        return;
+      }
+
+      const now = performance.now();
+      if (now - lastHoverTime < 40) return;
+      lastHoverTime = now;
+
+      updatePointer(ev);
+      raycaster.setFromCamera(pointerNdc, camera);
+
+      const mode = stateRef.current.cameraMode;
+      if (mode === 'overview') {
+        const hits = raycaster.intersectObjects(stadium.standHitMeshes, false);
+        const newStandId = hits.length > 0 ? (hits[0].object.userData.standId as string) : null;
+        if (newStandId !== hoveredStandId) {
+          hoveredStandId = newStandId;
+          renderer.domElement.style.cursor = newStandId ? 'pointer' : 'grab';
+          stateRef.current.onHoverStand(newStandId);
+          updateSeatColors();
+        }
+      } else if (mode === 'stand') {
+        const seatHits = raycaster.intersectObject(stadium.seatInstancedMesh, false);
+        let nextHoverIdx: number | null = null;
+        if (seatHits.length > 0 && seatHits[0].instanceId !== undefined) {
+          const idx = seatHits[0].instanceId;
+          const seatObj = stateRef.current.seats[idx];
+          if (seatObj && seatObj.standId === stateRef.current.activeStandId) {
+            nextHoverIdx = idx;
+          }
+        }
+        if (nextHoverIdx !== hoveredSeatInstance) {
+          hoveredSeatInstance = nextHoverIdx;
+          const seatObj = nextHoverIdx !== null ? stateRef.current.seats[nextHoverIdx] : null;
+          renderer.domElement.style.cursor =
+            seatObj && seatObj.status !== 'booked' ? 'pointer' : 'grab';
+          stateRef.current.onHoverSeat(seatObj);
+          updateSeatColors();
+        }
+      }
+    };
+
+    const handlePointerUp = (ev: PointerEvent) => {
+      if (stateRef.current.cameraMode === 'seat-view') {
+        isDraggingSeatLook = false;
+        renderer.domElement.style.cursor = 'grab';
+        return;
+      }
+
+      // Generous 12px tap tolerance so touch/hand taps on mobile/tablet feel instant and accurate!
+      const moveDist = Math.hypot(ev.clientX - pointerDownX, ev.clientY - pointerDownY);
+      if (moveDist > 12) return;
+
+      updatePointer(ev);
+      raycaster.setFromCamera(pointerNdc, camera);
+
+      const mode = stateRef.current.cameraMode;
+      if (mode === 'overview') {
+        const hits = raycaster.intersectObjects(stadium.standHitMeshes, false);
+        if (hits.length > 0) {
+          const standId = hits[0].object.userData.standId as string;
+          if (standId) stateRef.current.onSelectStand(standId);
+        }
+      } else if (mode === 'stand') {
+        const seatHits = raycaster.intersectObject(stadium.seatInstancedMesh, false);
+        if (seatHits.length > 0 && seatHits[0].instanceId !== undefined) {
+          const seatObj = stateRef.current.seats[seatHits[0].instanceId];
+          if (
+            seatObj &&
+            seatObj.standId === stateRef.current.activeStandId &&
+            seatObj.status !== 'booked'
+          ) {
+            stateRef.current.onToggleSeat(seatObj.id);
+          }
+        }
+      }
+    };
+
+    const handleDoubleClick = (ev: MouseEvent) => {
+      if (stateRef.current.cameraMode !== 'stand') return;
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointerNdc.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+      pointerNdc.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointerNdc, camera);
+      const seatHits = raycaster.intersectObject(stadium.seatInstancedMesh, false);
+      if (seatHits.length > 0 && seatHits[0].instanceId !== undefined) {
+        const seatObj = stateRef.current.seats[seatHits[0].instanceId];
+        if (seatObj && seatObj.standId === stateRef.current.activeStandId) {
+          stateRef.current.onEnterSeatView(seatObj.id);
+        }
+      }
+    };
+
+    const handleContextLost = (e: Event) => {
+      e.preventDefault();
+      setContextLost(true);
+    };
+    const handleContextRestored = () => {
+      setContextLost(false);
+    };
+
+    renderer.domElement.addEventListener('pointerdown', handlePointerDown);
+    renderer.domElement.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    renderer.domElement.addEventListener('dblclick', handleDoubleClick);
+    renderer.domElement.addEventListener('webglcontextlost', handleContextLost);
+    renderer.domElement.addEventListener('webglcontextrestored', handleContextRestored);
+
+    const handleResize = () => {
+      if (!container) return;
+      const w = container.clientWidth || window.innerWidth;
+      const h = container.clientHeight || window.innerHeight;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    };
+    window.addEventListener('resize', handleResize);
+
+    if (!isSoftwareGl) {
+      renderer.compile(scene, camera);
+    }
+
+    const clock = new THREE.Clock();
+    let frameId = 0;
+    let disposed = false;
+
+    const afterDraw = (cb: () => void) => {
+      const gl = renderer.getContext() as WebGL2RenderingContext;
+      if (gl && typeof gl.fenceSync === 'function') {
+        const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl.flush();
+        const poll = () => {
+          if (disposed) return;
+          const st = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
+          if (st === gl.UNSIGNALED) {
+            frameId = window.setTimeout(poll, 6);
+          } else {
+            if (sync) gl.deleteSync(sync);
+            frameId = window.setTimeout(cb, 80);
+          }
+        };
+        frameId = window.setTimeout(poll, 6);
+      } else {
+        frameId = window.setTimeout(cb, 90);
+      }
+    };
+
+    const projectStandPins = () => {
+      const showPins = stateRef.current.cameraMode === 'overview';
+      const w = container.clientWidth || window.innerWidth;
+      const h = container.clientHeight || window.innerHeight;
+
+      for (const item of standWorldCenters) {
+        const el = pinRefs.current[item.id];
+        if (!el) continue;
+        if (!showPins) {
+          el.style.opacity = '0';
+          el.style.pointerEvents = 'none';
+          continue;
+        }
+        _projVec.copy(item.pos).project(camera);
+        if (_projVec.z > 1) {
+          el.style.opacity = '0';
+          el.style.pointerEvents = 'none';
+          continue;
+        }
+        const sx = ((_projVec.x + 1) / 2) * w;
+        const sy = ((-_projVec.y + 1) / 2) * h;
+        // Hide pins that overlap header or dock
+        const inSafeZone = sx > 44 && sx < w - 44 && sy > 72 && sy < h - 104;
+        el.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) translate(-50%, -50%)`;
+        el.style.opacity = inSafeZone ? '1' : '0';
+        el.style.pointerEvents = inSafeZone ? 'auto' : 'none';
+      }
+    };
+
+    const tick = () => {
+      if (disposed) return;
+      const dt = Math.min(clock.getDelta(), 0.08);
+      const elapsed = clock.getElapsedTime();
+      const mode = stateRef.current.cameraMode;
+
+      stadium.ledRibbonTex.offset.x = (stadium.ledRibbonTex.offset.x + dt * 0.032) % 1;
+
+      stadium.spidercamGroup.position.set(
+        Math.sin(elapsed * 0.22) * 28,
+        22 + Math.sin(elapsed * 0.45) * 3.5,
+        Math.sin(elapsed * 0.44) * 18
+      );
+      stadium.spidercamGroup.lookAt(0, 1.0, 0);
+
+      if (stadium.nightMotes.visible) {
+        stadium.nightMotes.rotation.y = elapsed * 0.025;
+      }
+
+      if (Math.abs(camera.fov - desiredFov) > 0.05) {
+        camera.fov = THREE.MathUtils.damp(camera.fov, desiredFov, 5.5, dt);
+        camera.updateProjectionMatrix();
+      }
+
+      if (stadium.selectedBeacon.visible) {
+        stadium.selectedBeacon.rotation.y = elapsed * 1.4;
+        stadium.selectedBeacon.children[0].position.y = 2.65 + Math.sin(elapsed * 3.5) * 0.28;
+      }
+
+      if (mode === 'arrival') {
+        arrivalAngle += dt * 0.13;
+        const radius = 172 + Math.sin(elapsed * 0.35) * 14;
+        const camY = 92 + Math.cos(elapsed * 0.4) * 12;
+        _desiredPos.set(Math.cos(arrivalAngle) * radius, camY, Math.sin(arrivalAngle) * radius);
+        camera.position.x = THREE.MathUtils.damp(camera.position.x, _desiredPos.x, 3.2, dt);
+        camera.position.y = THREE.MathUtils.damp(camera.position.y, _desiredPos.y, 3.2, dt);
+        camera.position.z = THREE.MathUtils.damp(camera.position.z, _desiredPos.z, 3.2, dt);
+        camera.lookAt(0, 6, 0);
+      } else if (mode === 'seat-view') {
+        camera.position.x = THREE.MathUtils.damp(camera.position.x, targetCamPos.x, 5.8, dt);
+        camera.position.y = THREE.MathUtils.damp(camera.position.y, targetCamPos.y, 5.8, dt);
+        camera.position.z = THREE.MathUtils.damp(camera.position.z, targetCamPos.z, 5.8, dt);
+
+        _seatLookDir.subVectors(targetLookAt, targetCamPos).normalize();
+        _seatLookDir.applyAxisAngle(_upVec, seatYawOffset);
+        _seatRight.crossVectors(_seatLookDir, _upVec).normalize();
+        _seatLookDir.applyAxisAngle(_seatRight, seatPitchOffset);
+
+        _desiredTarget.copy(camera.position).addScaledVector(_seatLookDir, 60);
+        controls.target.x = THREE.MathUtils.damp(controls.target.x, _desiredTarget.x, 8, dt);
+        controls.target.y = THREE.MathUtils.damp(controls.target.y, _desiredTarget.y, 8, dt);
+        controls.target.z = THREE.MathUtils.damp(controls.target.z, _desiredTarget.z, 8, dt);
+        camera.lookAt(controls.target);
+      } else {
+        if (isTransitioning) {
+          camera.position.x = THREE.MathUtils.damp(camera.position.x, targetCamPos.x, 5.2, dt);
+          camera.position.y = THREE.MathUtils.damp(camera.position.y, targetCamPos.y, 5.2, dt);
+          camera.position.z = THREE.MathUtils.damp(camera.position.z, targetCamPos.z, 5.2, dt);
+
+          controls.target.x = THREE.MathUtils.damp(controls.target.x, targetLookAt.x, 5.2, dt);
+          controls.target.y = THREE.MathUtils.damp(controls.target.y, targetLookAt.y, 5.2, dt);
+          controls.target.z = THREE.MathUtils.damp(controls.target.z, targetLookAt.z, 5.2, dt);
+
+          if (
+            camera.position.distanceToSquared(targetCamPos) < 0.08 &&
+            controls.target.distanceToSquared(targetLookAt) < 0.08
+          ) {
+            isTransitioning = false;
+          }
+        }
+        controls.update();
+      }
+
+      renderer.render(scene, camera);
+      projectStandPins();
+
+      if (isSoftwareGl) {
+        afterDraw(tick);
+      } else {
+        frameId = requestAnimationFrame(tick);
+      }
+    };
+
+    tick();
+
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+      window.removeEventListener('resize', handleResize);
+      window.removeEventListener('pointerup', handlePointerUp);
+      controls.removeEventListener('start', onControlsStart);
+      renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
+      renderer.domElement.removeEventListener('pointermove', handlePointerMove);
+      renderer.domElement.removeEventListener('dblclick', handleDoubleClick);
+      renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
+      renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
+
+      controls.dispose();
+      envRT.dispose();
+      Object.values(skyTextures).forEach((t) => t.dispose());
+      stadium.disposables.geometries.forEach((g) => g.dispose());
+      stadium.disposables.materials.forEach((m) => m.dispose());
+      stadium.disposables.textures.forEach((t) => t.dispose());
+      renderer.dispose();
+      if (renderer.domElement.parentNode === container) {
+        container.removeChild(renderer.domElement);
+      }
+      sceneApiRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    sceneApiRef.current?.updateSeatColors();
+  }, [seats, activeStandId, selectedSeatIds, recommendedSeatIds, focusedSeatId, cameraMode]);
+
+  useEffect(() => {
+    sceneApiRef.current?.applyLighting(lightingPreset);
+  }, [lightingPreset]);
+
+  useEffect(() => {
+    sceneApiRef.current?.triggerCameraTransition();
+  }, [cameraMode, activeStandId, focusedSeatId]);
+
+  useEffect(() => {
+    sceneApiRef.current?.updateScoreboard(matchShortTitle);
+  }, [matchShortTitle]);
+
+  return (
+    <div className="relative w-full h-full">
+      <div ref={mountRef} className="w-full h-full" />
+
+      {/* Direct 3D-Projected Stand Selection Hotspots (Click with Mouse or Tap with Hand/Finger!) */}
+      <div className="absolute inset-0 pointer-events-none overflow-hidden z-10">
+        {STADIUM_STANDS.map((stand) => (
+          <button
+            key={stand.id}
+            ref={(el) => {
+              pinRefs.current[stand.id] = el;
+            }}
+            type="button"
+            onClick={() => onSelectStand(stand.id)}
+            onMouseEnter={() => onHoverStand(stand.id)}
+            onMouseLeave={() => onHoverStand(null)}
+            style={{ opacity: 0, pointerEvents: 'none' }}
+            className="absolute top-0 left-0 px-2.5 py-1.5 rounded-lg bg-[#0B111B]/90 hover:bg-amber-500 text-slate-100 hover:text-slate-950 border border-slate-600/80 hover:border-amber-300 shadow-lg transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <span className="text-[11px] font-semibold block leading-tight">
+              {stand.shortName}
+            </span>
+            <span className="text-[10px] font-mono-tabular opacity-80 block leading-tight">
+              ₹{stand.basePriceInr.toLocaleString('en-IN')}+
+            </span>
+          </button>
+        ))}
+      </div>
+
+      {contextLost && (
+        <div className="absolute inset-0 flex items-center justify-center bg-[#0B111B] text-slate-200 z-20">
+          <div className="max-w-md text-center px-6 py-8 border border-slate-800 rounded-xl bg-[#121A29]">
+            <h2 className="text-lg font-semibold mb-2">WebGL Rendering Paused</h2>
+            <p className="text-sm text-slate-400">
+              Your browser temporarily released the 3D graphics context. Reload or wait a moment to
+              restore the Narendra Modi Stadium viewport.
+            </p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,209 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // Entity validation blueprints synchronized with firebase-blueprint.json
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoUrl', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 200
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBooking(data, bookingId) {
+      return data.keys().hasAll([
+          'bookingId', 'userId', 'matchId', 'matchTitle', 'matchDate', 'venue',
+          'holderName', 'holderEmail', 'holderPhone', 'standId', 'standName',
+          'blockCode', 'tier', 'seatIds', 'seatLabels', 'seatPrices',
+          'totalPaidInr', 'entryGateId', 'entryGateName', 'entryGateLandmark',
+          'entryGateDistanceM', 'entryGateWalkMin', 'entryGatePath',
+          'signatureHash', 'qrPayload', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'bookingId', 'userId', 'matchId', 'matchTitle', 'matchDate', 'venue',
+          'holderName', 'holderEmail', 'holderPhone', 'standId', 'standName',
+          'blockCode', 'tier', 'seatIds', 'seatLabels', 'seatPrices',
+          'totalPaidInr', 'entryGateId', 'entryGateName', 'entryGateLandmark',
+          'entryGateDistanceM', 'entryGateWalkMin', 'entryGatePath',
+          'signatureHash', 'qrPayload', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.bookingId is string
+        && data.bookingId == bookingId
+        && data.bookingId.size() >= 4
+        && data.bookingId.size() <= 64
+        && isValidId(data.bookingId)
+        && data.userId is string
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.matchId is string
+        && data.matchId.size() >= 1
+        && data.matchId.size() <= 64
+        && isValidId(data.matchId)
+        && data.matchTitle is string
+        && data.matchTitle.size() >= 1
+        && data.matchTitle.size() <= 160
+        && data.matchDate is string
+        && data.matchDate.size() >= 1
+        && data.matchDate.size() <= 80
+        && data.venue is string
+        && data.venue.size() >= 1
+        && data.venue.size() <= 160
+        && data.holderName is string
+        && data.holderName.size() >= 2
+        && data.holderName.size() <= 120
+        && data.holderEmail is string
+        && data.holderEmail.size() >= 3
+        && data.holderEmail.size() <= 200
+        && data.holderPhone is string
+        && data.holderPhone.size() >= 4
+        && data.holderPhone.size() <= 32
+        && data.standId is string
+        && data.standId.size() >= 1
+        && data.standId.size() <= 64
+        && isValidId(data.standId)
+        && data.standName is string
+        && data.standName.size() >= 1
+        && data.standName.size() <= 120
+        && data.blockCode is string
+        && data.blockCode.size() >= 1
+        && data.blockCode.size() <= 32
+        && data.tier is string
+        && data.tier.size() >= 1
+        && data.tier.size() <= 48
+        && data.seatIds is list
+        && data.seatIds.size() >= 1
+        && data.seatIds.size() <= 6
+        && data.seatIds[0] is string
+        && data.seatIds[0].size() <= 64
+        && data.seatLabels is list
+        && data.seatLabels.size() == data.seatIds.size()
+        && data.seatLabels[0] is string
+        && data.seatLabels[0].size() <= 32
+        && data.seatPrices is list
+        && data.seatPrices.size() == data.seatIds.size()
+        && data.seatPrices[0] is number
+        && data.seatPrices[0] > 0
+        && data.totalPaidInr is number
+        && data.totalPaidInr > 0
+        && data.totalPaidInr <= 500000
+        && data.entryGateId is string
+        && data.entryGateId.size() >= 1
+        && data.entryGateId.size() <= 32
+        && isValidId(data.entryGateId)
+        && data.entryGateName is string
+        && data.entryGateName.size() >= 1
+        && data.entryGateName.size() <= 120
+        && data.entryGateLandmark is string
+        && data.entryGateLandmark.size() >= 1
+        && data.entryGateLandmark.size() <= 160
+        && data.entryGateDistanceM is number
+        && data.entryGateDistanceM > 0
+        && data.entryGateDistanceM <= 5000
+        && data.entryGateWalkMin is number
+        && data.entryGateWalkMin >= 1
+        && data.entryGateWalkMin <= 60
+        && data.entryGatePath is list
+        && data.entryGatePath.size() >= 1
+        && data.entryGatePath.size() <= 10
+        && data.entryGatePath[0] is string
+        && data.entryGatePath[0].size() <= 120
+        && data.signatureHash is string
+        && data.signatureHash.size() >= 8
+        && data.signatureHash.size() <= 64
+        && isValidId(data.signatureHash)
+        && data.qrPayload is string
+        && data.qrPayload.size() >= 10
+        && data.qrPayload.size() <= 2000
+        && data.status in ['confirmed', 'cancelled']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Private User Profile collection (strict PII isolation)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoUrl', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // User-owned Stadium Ticket Bookings collection
+    match /bookings/{bookingId} {
+      allow get: if isValidId(bookingId)
+        && isVerifiedUser()
+        && existing().userId == request.auth.uid;
+      allow list: if isVerifiedUser()
+        && existing().userId == request.auth.uid;
+      allow create: if isValidId(bookingId)
+        && isVerifiedUser()
+        && isValidBooking(incoming(), bookingId)
+        && incoming().status == 'confirmed'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(bookingId)
+        && isVerifiedUser()
+        && isValidBooking(incoming(), bookingId)
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().bookingId == existing().bookingId
+        && incoming().createdAt == existing().createdAt
+        && existing().status == 'confirmed'
+        && incoming().status == 'cancelled'
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if false;
+    }
+  }
+}

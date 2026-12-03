@@ -1,0 +1,252 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile storing verified Google identity metadata.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Authentication user UID."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "User full display name."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Verified account email address."
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional avatar URL."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was first created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest profile update."
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "Booking": {
+      "title": "Booking",
+      "description": "Confirmed or cancelled stadium ticket pass owned by an authenticated user.",
+      "type": "object",
+      "properties": {
+        "bookingId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique booking reference ID matching the document ID."
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "matchId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Identifier of the cricket fixture."
+        },
+        "matchTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Match title."
+        },
+        "matchDate": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Human-readable match date and start time."
+        },
+        "venue": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Stadium venue name and city."
+        },
+        "holderName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120,
+          "description": "Pass holder full name."
+        },
+        "holderEmail": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Pass holder email address."
+        },
+        "holderPhone": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 32,
+          "description": "Pass holder contact phone."
+        },
+        "standId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Identifier of the stadium stand."
+        },
+        "standName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Full stand display name."
+        },
+        "blockCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Stadium block code."
+        },
+        "tier": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "description": "Stand tier classification."
+        },
+        "seatIds": {
+          "type": "array",
+          "description": "Bounded list of 1 to 6 reserved seat identifiers."
+        },
+        "seatLabels": {
+          "type": "array",
+          "description": "Bounded list of 1 to 6 human-readable seat labels (Row-Seat)."
+        },
+        "seatPrices": {
+          "type": "array",
+          "description": "Bounded list of 1 to 6 per-seat prices in INR."
+        },
+        "totalPaidInr": {
+          "type": "number",
+          "description": "Total payable amount in INR including facility fee."
+        },
+        "entryGateId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Assigned optimal entry gate ID."
+        },
+        "entryGateName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Assigned optimal entry gate label."
+        },
+        "entryGateLandmark": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Nearby landmark for entry gate."
+        },
+        "entryGateDistanceM": {
+          "type": "number",
+          "description": "Walking distance in meters from entry gate."
+        },
+        "entryGateWalkMin": {
+          "type": "number",
+          "description": "Estimated walking time in minutes."
+        },
+        "entryGatePath": {
+          "type": "array",
+          "description": "Bounded list of concourse path labels (1 to 10 nodes)."
+        },
+        "signatureHash": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic booking verification signature."
+        },
+        "qrPayload": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 2000,
+          "description": "Encoded turnstile QR verification string."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["confirmed", "cancelled"],
+          "description": "Booking lifecycle state; cancelled is terminal."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when booking was issued."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest booking state change."
+        }
+      },
+      "required": [
+        "bookingId",
+        "userId",
+        "matchId",
+        "matchTitle",
+        "matchDate",
+        "venue",
+        "holderName",
+        "holderEmail",
+        "holderPhone",
+        "standId",
+        "standName",
+        "blockCode",
+        "tier",
+        "seatIds",
+        "seatLabels",
+        "seatPrices",
+        "totalPaidInr",
+        "entryGateId",
+        "entryGateName",
+        "entryGateLandmark",
+        "entryGateDistanceM",
+        "entryGateWalkMin",
+        "entryGatePath",
+        "signatureHash",
+        "qrPayload",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profile strictly scoped to the authenticated owner."
+    },
+    "/bookings/{bookingId}": {
+      "schema": { "$ref": "#/entities/Booking" },
+      "description": "User-owned stadium matchday bookings supporting creation and terminal cancellation."
+    }
+  }
+}
