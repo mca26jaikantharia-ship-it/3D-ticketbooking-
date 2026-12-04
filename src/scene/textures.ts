@@ -1140,3 +1140,51 @@ export function createSkyDomeTexture(preset: LightingPreset): THREE.CanvasTextur
   tex.needsUpdate = true;
   return tex;
 }
+
+/**
+ * Deep velvet midnight-black night sky for the Seat View floodlights-off T20 World Cup Drone & Fireworks Show
+ */
+export function createShowBlackoutSkyTexture(): THREE.CanvasTexture {
+  const w = 1024;
+  const h = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0.0, '#010206');
+  grad.addColorStop(0.36, '#03060f');
+  grad.addColorStop(0.49, '#090e1c');
+  grad.addColorStop(0.55, '#12131f');
+  grad.addColorStop(0.68, '#05070e');
+  grad.addColorStop(1.0, '#020307');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  // Crisp subtle night stars
+  for (let i = 0; i < 360; i++) {
+    const x = Math.abs((Math.sin(i * 127.1) * 43758.5) % 1) * w;
+    const y = Math.abs((Math.sin(i * 311.7) * 43758.5) % 1) * (h * 0.44);
+    const r = i % 9 === 0 ? 1.35 : 0.75;
+    ctx.fillStyle = `rgba(226, 232, 240, ${0.14 + (i % 5) * 0.08})`;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Faint warm Ahmedabad city horizon glow
+  const horizonGlow = ctx.createLinearGradient(0, h * 0.47, 0, h * 0.56);
+  horizonGlow.addColorStop(0, 'rgba(245, 158, 11, 0)');
+  horizonGlow.addColorStop(0.5, 'rgba(217, 119, 6, 0.09)');
+  horizonGlow.addColorStop(1, 'rgba(245, 158, 11, 0)');
+  ctx.fillStyle = horizonGlow;
+  ctx.fillRect(0, h * 0.47, w, h * 0.09);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.mapping = THREE.EquirectangularReflectionMapping;
+  tex.needsUpdate = true;
+  return tex;
+}
+

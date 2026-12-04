@@ -25,9 +25,11 @@ export interface BuiltStadiumHandles {
   standHitMeshes: THREE.Mesh[];
   standHighlightRings: Map<string, THREE.Mesh>;
   ledRingMat: THREE.MeshStandardMaterial;
+  ledWallMat: THREE.MeshStandardMaterial;
   ledRibbonTex: THREE.CanvasTexture;
   hospitalityMat: THREE.MeshStandardMaterial;
   roofCanopyMat: THREE.MeshPhysicalMaterial;
+  scoreboardMat: THREE.MeshStandardMaterial;
   volumetricBeamsGroup: THREE.Group;
   nightMotes: THREE.Points;
   spidercamGroup: THREE.Group;
@@ -1980,9 +1982,11 @@ export function buildNarendraModiStadium(
     standHitMeshes,
     standHighlightRings,
     ledRingMat,
+    ledWallMat,
     ledRibbonTex,
     hospitalityMat,
     roofCanopyMat,
+    scoreboardMat: sbMat,
     volumetricBeamsGroup,
     nightMotes,
     spidercamGroup,

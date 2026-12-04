@@ -14,7 +14,12 @@ import {
   writeRealMoteraSeatColor,
   type BuiltStadiumHandles,
 } from '../scene/stadiumBuilder';
-import { createScoreboardTexture, createSkyDomeTexture } from '../scene/textures';
+import { createDroneFireworksShow } from '../scene/droneFireworksShow';
+import {
+  createScoreboardTexture,
+  createShowBlackoutSkyTexture,
+  createSkyDomeTexture,
+} from '../scene/textures';
 import type { CameraMode, LightingPreset, SeatNode } from '../types/stadium';
 
 interface StadiumViewportProps {
@@ -26,6 +31,7 @@ interface StadiumViewportProps {
   recommendedSeatIds: string[];
   focusedSeatId: string | null;
   lightingPreset: LightingPreset;
+  droneShowEnabled: boolean;
   onSelectStand: (standId: string) => void;
   onToggleSeat: (seatId: string) => void;
   onHoverStand: (standId: string | null) => void;
@@ -71,6 +77,7 @@ export default function StadiumViewport({
   recommendedSeatIds,
   focusedSeatId,
   lightingPreset,
+  droneShowEnabled,
   onSelectStand,
   onToggleSeat,
   onHoverStand,
@@ -89,6 +96,7 @@ export default function StadiumViewport({
     recommendedSeatIds,
     focusedSeatId,
     lightingPreset,
+    droneShowEnabled,
     onSelectStand,
     onToggleSeat,
     onHoverStand,
@@ -104,6 +112,7 @@ export default function StadiumViewport({
     recommendedSeatIds,
     focusedSeatId,
     lightingPreset,
+    droneShowEnabled,
     onSelectStand,
     onToggleSeat,
     onHoverStand,
@@ -170,6 +179,7 @@ export default function StadiumViewport({
       twilight: createSkyDomeTexture('twilight'),
       daylight: createSkyDomeTexture('daylight'),
     };
+    const showBlackoutSkyTex = createShowBlackoutSkyTexture();
     scene.background = skyTextures.floodlights;
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
@@ -218,6 +228,10 @@ export default function StadiumViewport({
     );
     scene.add(stadium.root);
 
+    // Seat View Spectacle: Synchronized T20 World Cup + India Map 3D Drone Show & Roof-Rim Fireworks
+    const droneFireworksShow = createDroneFireworksShow();
+    scene.add(droneFireworksShow.root);
+
     // Precompute 3D world centers for all 12 stand floating interactive hotspots
     const standWorldCenters = STADIUM_STANDS.map((s) => ({
       id: s.id,
@@ -249,26 +263,60 @@ export default function StadiumViewport({
     const targetLookAt = new THREE.Vector3(0, 6, 0);
     let desiredFov = 48;
 
+    // Baseline lighting targets saved per preset so Seat View floodlights-off blackout interpolates cleanly
+    const baseLighting = {
+      hemiIntensity: 0.78,
+      keyIntensity: 1.48,
+      rimIntensity: 0.64,
+      pitchGlowIntensity: 0.98,
+      warmBowlIntensity: 0.45,
+      ledRingEmissive: 0.92,
+      ledWallEmissive: 0.38,
+      hospitalityEmissive: 0.56,
+      scoreboardEmissive: 0.62,
+      roofEmissive: 0.06,
+      bloomStrength: 0.09,
+      bloomThreshold: 1.3,
+      exposure: 0.96,
+      fogHex: 0x080e1a,
+      fogDensity: 0.00068,
+    };
+    const ledRingLitColor = new THREE.Color(0xfaf7ee);
+    const ledRingOffColor = new THREE.Color(0x1e293b);
+    const fogBaseColor = new THREE.Color(0x080e1a);
+    const fogBlackoutColor = new THREE.Color(0x02040a);
+    let showBlackoutFactor = 0;
+    let wasShowActive = false;
+
     const applyLighting = (preset: LightingPreset) => {
-      scene.background = skyTextures[preset];
+      const showActiveNow =
+        stateRef.current.cameraMode === 'seat-view' && stateRef.current.droneShowEnabled;
+      scene.background = showActiveNow ? showBlackoutSkyTex : skyTextures[preset];
       const { surroundings } = stadium;
 
       if (preset === 'daylight') {
-        scene.fog = new THREE.FogExp2('#c3ddf2', 0.00046);
+        baseLighting.fogHex = 0xc3ddf2;
+        baseLighting.fogDensity = 0.00046;
+        baseLighting.hemiIntensity = 1.05;
+        baseLighting.keyIntensity = 1.85;
+        baseLighting.rimIntensity = 0.52;
+        baseLighting.pitchGlowIntensity = 0.08;
+        baseLighting.warmBowlIntensity = 0.12;
+        baseLighting.ledRingEmissive = 0.16;
+        baseLighting.ledWallEmissive = 0.24;
+        baseLighting.hospitalityEmissive = 0.16;
+        baseLighting.scoreboardEmissive = 0.46;
+        baseLighting.roofEmissive = 0.02;
+        baseLighting.bloomStrength = 0.03;
+        baseLighting.bloomThreshold = 1.4;
+        baseLighting.exposure = 0.94;
+
         hemiLight.color.setHex(0xe8f5ff);
         hemiLight.groundColor.setHex(0x4b473a);
-        hemiLight.intensity = 1.05;
         keyLight.color.setHex(0xfff9e6);
-        keyLight.intensity = 1.85;
         keyLight.position.set(170, 185, 85);
         rimLight.color.setHex(0xbfdbfe);
-        rimLight.intensity = 0.52;
-        pitchGlowLight.intensity = 0.08;
-        warmBowlFill.intensity = 0.12;
-        stadium.ledRingMat.emissiveIntensity = 0.16;
-        stadium.hospitalityMat.emissiveIntensity = 0.16;
         stadium.roofCanopyMat.emissive.setHex(0xcbd5e1);
-        stadium.roofCanopyMat.emissiveIntensity = 0.02;
         stadium.volumetricBeamsGroup.visible = false;
         stadium.nightMotes.visible = false;
         surroundings.streetLampMat.emissiveIntensity = 0.1;
@@ -276,28 +324,30 @@ export default function StadiumViewport({
         surroundings.nightGlowMaterials.forEach((m) => {
           m.emissiveIntensity = 0.06;
         });
-        if (bloomPass) {
-          bloomPass.strength = 0.03;
-          bloomPass.threshold = 1.4;
-        }
-        renderer.toneMappingExposure = 0.94;
       } else if (preset === 'twilight') {
         // Golden-Hour Ahmedabad raking sunlight without blinding glare
-        scene.fog = new THREE.FogExp2('#241d2e', 0.00062);
+        baseLighting.fogHex = 0x241d2e;
+        baseLighting.fogDensity = 0.00062;
+        baseLighting.hemiIntensity = 0.82;
+        baseLighting.keyIntensity = 1.72;
+        baseLighting.rimIntensity = 0.65;
+        baseLighting.pitchGlowIntensity = 0.65;
+        baseLighting.warmBowlIntensity = 0.36;
+        baseLighting.ledRingEmissive = 0.72;
+        baseLighting.ledWallEmissive = 0.34;
+        baseLighting.hospitalityEmissive = 0.5;
+        baseLighting.scoreboardEmissive = 0.56;
+        baseLighting.roofEmissive = 0.06;
+        baseLighting.bloomStrength = 0.07;
+        baseLighting.bloomThreshold = 1.32;
+        baseLighting.exposure = 0.95;
+
         hemiLight.color.setHex(0xfed7aa);
         hemiLight.groundColor.setHex(0x302721);
-        hemiLight.intensity = 0.82;
         keyLight.color.setHex(0xfba14b);
-        keyLight.intensity = 1.72;
         keyLight.position.set(-220, 74, 65);
         rimLight.color.setHex(0x93c5fd);
-        rimLight.intensity = 0.65;
-        pitchGlowLight.intensity = 0.65;
-        warmBowlFill.intensity = 0.36;
-        stadium.ledRingMat.emissiveIntensity = 0.72;
-        stadium.hospitalityMat.emissiveIntensity = 0.5;
         stadium.roofCanopyMat.emissive.setHex(0xe5cfa0);
-        stadium.roofCanopyMat.emissiveIntensity = 0.06;
         stadium.volumetricBeamsGroup.visible = false;
         stadium.nightMotes.visible = true;
         surroundings.streetLampMat.emissiveIntensity = 0.68;
@@ -305,28 +355,30 @@ export default function StadiumViewport({
         surroundings.nightGlowMaterials.forEach((m) => {
           m.emissiveIntensity = 0.28;
         });
-        if (bloomPass) {
-          bloomPass.strength = 0.07;
-          bloomPass.threshold = 1.32;
-        }
-        renderer.toneMappingExposure = 0.95;
       } else {
         // Calm, natural night match lighting — crisp turf, seats & players with zero eye-hurting flash
-        scene.fog = new THREE.FogExp2('#080e1a', 0.00068);
+        baseLighting.fogHex = 0x080e1a;
+        baseLighting.fogDensity = 0.00068;
+        baseLighting.hemiIntensity = 0.78;
+        baseLighting.keyIntensity = 1.48;
+        baseLighting.rimIntensity = 0.64;
+        baseLighting.pitchGlowIntensity = 0.98;
+        baseLighting.warmBowlIntensity = 0.45;
+        baseLighting.ledRingEmissive = 0.92;
+        baseLighting.ledWallEmissive = 0.38;
+        baseLighting.hospitalityEmissive = 0.56;
+        baseLighting.scoreboardEmissive = 0.62;
+        baseLighting.roofEmissive = 0.06;
+        baseLighting.bloomStrength = 0.09;
+        baseLighting.bloomThreshold = 1.3;
+        baseLighting.exposure = 0.96;
+
         hemiLight.color.setHex(0xbfe0ff);
         hemiLight.groundColor.setHex(0x1f2b20);
-        hemiLight.intensity = 0.78;
         keyLight.color.setHex(0xf8fafc);
-        keyLight.intensity = 1.48;
         keyLight.position.set(95, 165, 95);
         rimLight.color.setHex(0x60a5fa);
-        rimLight.intensity = 0.64;
-        pitchGlowLight.intensity = 0.98;
-        warmBowlFill.intensity = 0.45;
-        stadium.ledRingMat.emissiveIntensity = 0.92;
-        stadium.hospitalityMat.emissiveIntensity = 0.56;
         stadium.roofCanopyMat.emissive.setHex(0xcbd5e1);
-        stadium.roofCanopyMat.emissiveIntensity = 0.06;
         stadium.volumetricBeamsGroup.visible = false;
         stadium.nightMotes.visible = true;
         surroundings.streetLampMat.emissiveIntensity = 0.85;
@@ -334,11 +386,27 @@ export default function StadiumViewport({
         surroundings.nightGlowMaterials.forEach((m) => {
           m.emissiveIntensity = 0.36;
         });
+      }
+
+      fogBaseColor.setHex(baseLighting.fogHex);
+      if (!showActiveNow && showBlackoutFactor < 0.01) {
+        scene.fog = new THREE.FogExp2(baseLighting.fogHex, baseLighting.fogDensity);
+        hemiLight.intensity = baseLighting.hemiIntensity;
+        keyLight.intensity = baseLighting.keyIntensity;
+        rimLight.intensity = baseLighting.rimIntensity;
+        pitchGlowLight.intensity = baseLighting.pitchGlowIntensity;
+        warmBowlFill.intensity = baseLighting.warmBowlIntensity;
+        stadium.ledRingMat.color.copy(ledRingLitColor);
+        stadium.ledRingMat.emissiveIntensity = baseLighting.ledRingEmissive;
+        stadium.ledWallMat.emissiveIntensity = baseLighting.ledWallEmissive;
+        stadium.hospitalityMat.emissiveIntensity = baseLighting.hospitalityEmissive;
+        stadium.scoreboardMat.emissiveIntensity = baseLighting.scoreboardEmissive;
+        stadium.roofCanopyMat.emissiveIntensity = baseLighting.roofEmissive;
         if (bloomPass) {
-          bloomPass.strength = 0.09;
-          bloomPass.threshold = 1.3;
+          bloomPass.strength = baseLighting.bloomStrength;
+          bloomPass.threshold = baseLighting.bloomThreshold;
         }
-        renderer.toneMappingExposure = 0.96;
+        renderer.toneMappingExposure = baseLighting.exposure;
       }
     };
 
@@ -461,8 +529,15 @@ export default function StadiumViewport({
           seatYawOffset = 0;
           seatPitchOffset = 0;
           targetCamPos.set(seatObj.eyePosition.x, seatObj.eyePosition.y, seatObj.eyePosition.z);
-          targetLookAt.set(seatObj.lookTarget.x, seatObj.lookTarget.y, seatObj.lookTarget.z);
-          desiredFov = 60; // Authentic wide stadium human eye sightline matching Photo 2!
+          if (stateRef.current.droneShowEnabled) {
+            // Frame both the 22-yard cricket pitch below AND the opposite roof fireworks + India/T20 Drone Show above!
+            const showLookY = Math.min(34, seatObj.eyePosition.y + 18);
+            targetLookAt.set(0, showLookY, 0);
+            desiredFov = 64;
+          } else {
+            targetLookAt.set(seatObj.lookTarget.x, seatObj.lookTarget.y, seatObj.lookTarget.z);
+            desiredFov = 60;
+          }
           isTransitioning = true;
         }
       } else if (mode === 'arrival') {
@@ -529,8 +604,8 @@ export default function StadiumViewport({
           const dy = ev.clientY - dragStartY;
           dragStartX = ev.clientX;
           dragStartY = ev.clientY;
-          seatYawOffset = THREE.MathUtils.clamp(seatYawOffset - dx * 0.0044, -1.35, 1.35);
-          seatPitchOffset = THREE.MathUtils.clamp(seatPitchOffset - dy * 0.0034, -0.45, 0.58);
+          seatYawOffset = THREE.MathUtils.clamp(seatYawOffset - dx * 0.0044, -1.55, 1.55);
+          seatPitchOffset = THREE.MathUtils.clamp(seatPitchOffset - dy * 0.0034, -0.55, 0.92);
         } else {
           renderer.domElement.style.cursor = 'grab';
         }
@@ -743,6 +818,70 @@ export default function StadiumViewport({
         stadium.nightMotes.rotation.y = elapsed * 0.025;
       }
 
+      // Seat View Floodlights-Off Blackout + Synchronized T20 World Cup / India Map Drone & Fireworks Show
+      const isShowActive = mode === 'seat-view' && stateRef.current.droneShowEnabled;
+      if (isShowActive !== wasShowActive) {
+        wasShowActive = isShowActive;
+        if (isShowActive) {
+          droneFireworksShow.resetShow();
+          scene.background = showBlackoutSkyTex;
+        } else {
+          scene.background = skyTextures[stateRef.current.lightingPreset];
+        }
+      }
+
+      const targetBlackout = isShowActive ? 1 : 0;
+      if (Math.abs(showBlackoutFactor - targetBlackout) > 0.002 || isShowActive) {
+        showBlackoutFactor = THREE.MathUtils.damp(showBlackoutFactor, targetBlackout, 2.5, dt);
+        const b = showBlackoutFactor;
+
+        // Smoothly switch off stadium floodlights & dim bowl into dramatic night-show blackout
+        hemiLight.intensity = THREE.MathUtils.lerp(baseLighting.hemiIntensity, 0.16, b);
+        keyLight.intensity = THREE.MathUtils.lerp(baseLighting.keyIntensity, 0.16, b);
+        rimLight.intensity = THREE.MathUtils.lerp(baseLighting.rimIntensity, 0.14, b);
+        pitchGlowLight.intensity = THREE.MathUtils.lerp(baseLighting.pitchGlowIntensity, 0.1, b);
+        warmBowlFill.intensity = THREE.MathUtils.lerp(baseLighting.warmBowlIntensity, 0.06, b);
+
+        stadium.ledRingMat.color.copy(ledRingLitColor).lerp(ledRingOffColor, b);
+        stadium.ledRingMat.emissiveIntensity = THREE.MathUtils.lerp(
+          baseLighting.ledRingEmissive,
+          0.015,
+          b
+        );
+        stadium.ledWallMat.emissiveIntensity = THREE.MathUtils.lerp(
+          baseLighting.ledWallEmissive,
+          0.1,
+          b
+        );
+        stadium.hospitalityMat.emissiveIntensity = THREE.MathUtils.lerp(
+          baseLighting.hospitalityEmissive,
+          0.12,
+          b
+        );
+        stadium.scoreboardMat.emissiveIntensity = THREE.MathUtils.lerp(
+          baseLighting.scoreboardEmissive,
+          0.22,
+          b
+        );
+        stadium.roofCanopyMat.emissiveIntensity = THREE.MathUtils.lerp(
+          baseLighting.roofEmissive,
+          0.008,
+          b
+        );
+
+        if (scene.fog instanceof THREE.FogExp2) {
+          scene.fog.color.copy(fogBaseColor).lerp(fogBlackoutColor, b);
+          scene.fog.density = THREE.MathUtils.lerp(baseLighting.fogDensity, 0.00052, b);
+        }
+        if (bloomPass) {
+          bloomPass.strength = THREE.MathUtils.lerp(baseLighting.bloomStrength, 0.34, b);
+          bloomPass.threshold = THREE.MathUtils.lerp(baseLighting.bloomThreshold, 0.78, b);
+        }
+        renderer.toneMappingExposure = THREE.MathUtils.lerp(baseLighting.exposure, 1.06, b);
+      }
+
+      droneFireworksShow.update(dt, elapsed, isShowActive, isShowActive ? targetCamPos : null);
+
       if (Math.abs(camera.fov - desiredFov) > 0.05) {
         camera.fov = THREE.MathUtils.damp(camera.fov, desiredFov, 5.5, dt);
         camera.updateProjectionMatrix();
@@ -829,6 +968,8 @@ export default function StadiumViewport({
       controls.dispose();
       composer?.dispose();
       envRT.dispose();
+      showBlackoutSkyTex.dispose();
+      droneFireworksShow.dispose();
       Object.values(skyTextures).forEach((t) => t.dispose());
       stadium.disposables.geometries.forEach((g) => g.dispose());
       stadium.disposables.materials.forEach((m) => m.dispose());
@@ -852,7 +993,7 @@ export default function StadiumViewport({
 
   useEffect(() => {
     sceneApiRef.current?.triggerCameraTransition();
-  }, [cameraMode, activeStandId, focusedSeatId]);
+  }, [cameraMode, activeStandId, focusedSeatId, droneShowEnabled]);
 
   useEffect(() => {
     sceneApiRef.current?.updateScoreboard(matchShortTitle);

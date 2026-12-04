@@ -12,11 +12,14 @@ import {
   Minus,
   Moon,
   SlidersHorizontal,
+  Sparkles,
   Sun,
   Sunset,
   Ticket,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import AuthModal from './components/AuthModal';
 import BookingModal from './components/BookingModal';
 import SeatFinderDrawer from './components/SeatFinderDrawer';
@@ -120,6 +123,228 @@ export default function App() {
   const [finderDrawerOpen, setFinderDrawerOpen] = useState(false);
   const [modalMode, setModalMode] = useState<'checkout' | 'wallet' | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  // Seat View T20 World Cup Drone & Fireworks Show (floodlights turn off automatically on View Seat)
+  const [droneShowEnabled, setDroneShowEnabled] = useState(true);
+
+  // Dual Stadium Audio System:
+  // 1) Arrival MP3 (/assets/aistudio/1204_de183188.MP3) plays before user taps "Enter 3D Stadium"
+  // 2) Seat View MP3 (/assets/aistudio/1204_1__e11e1dbb.MP3 — 1204(1)) plays whenever user taps "Seat View" while booking
+  const arrivalAudioRef = useRef<HTMLAudioElement | null>(null);
+  const seatViewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const arrivalFadeTimerRef = useRef<number | null>(null);
+  const seatViewFadeTimerRef = useRef<number | null>(null);
+  const arrivalMutedRef = useRef(false);
+  const cameraModeRef = useRef<CameraMode>(cameraMode);
+  cameraModeRef.current = cameraMode;
+
+  const [audioPlaying, setAudioPlaying] = useState(false);
+  const [audioMuted, setAudioMuted] = useState(false);
+
+  const stopArrivalFade = useCallback(() => {
+    if (arrivalFadeTimerRef.current !== null) {
+      window.clearInterval(arrivalFadeTimerRef.current);
+      arrivalFadeTimerRef.current = null;
+    }
+  }, []);
+
+  const stopSeatViewFade = useCallback(() => {
+    if (seatViewFadeTimerRef.current !== null) {
+      window.clearInterval(seatViewFadeTimerRef.current);
+      seatViewFadeTimerRef.current = null;
+    }
+  }, []);
+
+  const fadeOutArrivalAudio = useCallback(() => {
+    const audio = arrivalAudioRef.current;
+    if (!audio || audio.paused) return;
+    stopArrivalFade();
+    arrivalFadeTimerRef.current = window.setInterval(() => {
+      if (!arrivalAudioRef.current) {
+        stopArrivalFade();
+        return;
+      }
+      const nextVol = Math.max(0, arrivalAudioRef.current.volume - 0.12);
+      arrivalAudioRef.current.volume = nextVol;
+      if (nextVol <= 0.01) {
+        arrivalAudioRef.current.pause();
+        arrivalAudioRef.current.volume = 0.85;
+        stopArrivalFade();
+      }
+    }, 50);
+  }, [stopArrivalFade]);
+
+  const fadeOutSeatViewAudio = useCallback(() => {
+    const audio = seatViewAudioRef.current;
+    if (!audio || audio.paused) return;
+    stopSeatViewFade();
+    seatViewFadeTimerRef.current = window.setInterval(() => {
+      if (!seatViewAudioRef.current) {
+        stopSeatViewFade();
+        return;
+      }
+      const nextVol = Math.max(0, seatViewAudioRef.current.volume - 0.12);
+      seatViewAudioRef.current.volume = nextVol;
+      if (nextVol <= 0.01) {
+        seatViewAudioRef.current.pause();
+        seatViewAudioRef.current.currentTime = 0;
+        seatViewAudioRef.current.volume = 0.95;
+        stopSeatViewFade();
+      }
+    }, 50);
+  }, [stopSeatViewFade]);
+
+  const startArrivalAudio = useCallback(async () => {
+    const audio = arrivalAudioRef.current;
+    if (!audio) return false;
+    stopArrivalFade();
+    stopSeatViewFade();
+    seatViewAudioRef.current?.pause();
+    audio.volume = 0.85;
+    audio.muted = false;
+    try {
+      await audio.play();
+      setAudioPlaying(true);
+      setAudioMuted(false);
+      arrivalMutedRef.current = false;
+      return true;
+    } catch {
+      setAudioPlaying(false);
+      return false;
+    }
+  }, [stopArrivalFade, stopSeatViewFade]);
+
+  const startSeatViewAudio = useCallback(
+    async (restartFromBeginning = true) => {
+      const audio = seatViewAudioRef.current;
+      if (!audio) return false;
+      stopArrivalFade();
+      stopSeatViewFade();
+      arrivalAudioRef.current?.pause();
+      if (restartFromBeginning) {
+        audio.currentTime = 0;
+      }
+      audio.volume = 0.95;
+      audio.muted = false;
+      try {
+        await audio.play();
+        setAudioPlaying(true);
+        setAudioMuted(false);
+        return true;
+      } catch {
+        setAudioPlaying(false);
+        return false;
+      }
+    },
+    [stopArrivalFade, stopSeatViewFade]
+  );
+
+  const toggleStadiumAudio = useCallback(() => {
+    const isArrival = cameraModeRef.current === 'arrival';
+    const activeAudio = isArrival ? arrivalAudioRef.current : seatViewAudioRef.current;
+    if (!activeAudio) return;
+
+    if (!activeAudio.paused && !audioMuted) {
+      stopArrivalFade();
+      stopSeatViewFade();
+      arrivalAudioRef.current?.pause();
+      seatViewAudioRef.current?.pause();
+      if (isArrival) {
+        arrivalMutedRef.current = true;
+      }
+      setAudioPlaying(false);
+      setAudioMuted(true);
+    } else {
+      setAudioMuted(false);
+      if (isArrival) {
+        arrivalMutedRef.current = false;
+        void startArrivalAudio();
+      } else {
+        void startSeatViewAudio(false);
+      }
+    }
+  }, [audioMuted, startArrivalAudio, startSeatViewAudio, stopArrivalFade, stopSeatViewFade]);
+
+  // Initialize both MP3 tracks once on mount & attempt arrival autoplay before user taps Enter 3D Stadium
+  useEffect(() => {
+    const arrivalAudio = new Audio('/assets/aistudio/1204_de183188.MP3');
+    arrivalAudio.loop = true;
+    arrivalAudio.preload = 'auto';
+    arrivalAudio.volume = 0.85;
+    arrivalAudioRef.current = arrivalAudio;
+
+    const seatViewAudio = new Audio('/assets/aistudio/1204_1__e11e1dbb.MP3');
+    seatViewAudio.loop = true;
+    seatViewAudio.preload = 'auto';
+    seatViewAudio.volume = 0.95;
+    seatViewAudioRef.current = seatViewAudio;
+
+    const syncPlayingState = () => {
+      const playing = !arrivalAudio.paused || !seatViewAudio.paused;
+      setAudioPlaying(playing);
+    };
+
+    arrivalAudio.addEventListener('play', syncPlayingState);
+    arrivalAudio.addEventListener('pause', syncPlayingState);
+    seatViewAudio.addEventListener('play', syncPlayingState);
+    seatViewAudio.addEventListener('pause', syncPlayingState);
+
+    void startArrivalAudio();
+
+    return () => {
+      stopArrivalFade();
+      stopSeatViewFade();
+      arrivalAudio.removeEventListener('play', syncPlayingState);
+      arrivalAudio.removeEventListener('pause', syncPlayingState);
+      seatViewAudio.removeEventListener('play', syncPlayingState);
+      seatViewAudio.removeEventListener('pause', syncPlayingState);
+      arrivalAudio.pause();
+      seatViewAudio.pause();
+      arrivalAudio.src = '';
+      seatViewAudio.src = '';
+      arrivalAudioRef.current = null;
+      seatViewAudioRef.current = null;
+    };
+  }, [startArrivalAudio, stopArrivalFade, stopSeatViewFade]);
+
+  // If browser blocked autoplay on arrival screen, start arrival MP3 on the first user gesture before entering
+  useEffect(() => {
+    if (cameraMode !== 'arrival' || audioPlaying || audioMuted) return;
+
+    const unlockOnGesture = (ev: Event) => {
+      if (arrivalMutedRef.current) return;
+      const target = ev.target as HTMLElement | null;
+      if (
+        target?.closest('[data-enter-stadium="true"]') ||
+        target?.closest('[data-anthem-toggle="true"]')
+      ) {
+        return;
+      }
+      void startArrivalAudio();
+    };
+
+    window.addEventListener('pointerdown', unlockOnGesture, { capture: true, once: true });
+    window.addEventListener('keydown', unlockOnGesture, { capture: true, once: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockOnGesture, { capture: true });
+      window.removeEventListener('keydown', unlockOnGesture, { capture: true });
+    };
+  }, [cameraMode, audioPlaying, audioMuted, startArrivalAudio]);
+
+  // Smoothly fade out Seat View audio (1204(1)) whenever exiting Seat View
+  useEffect(() => {
+    if (cameraMode !== 'seat-view') {
+      fadeOutSeatViewAudio();
+    }
+  }, [cameraMode, fadeOutSeatViewAudio]);
+
+  const handleEnterStadium = useCallback(
+    (targetMode: CameraMode = 'overview') => {
+      setCameraMode(targetMode);
+      fadeOutArrivalAudio();
+    },
+    [fadeOutArrivalAudio]
+  );
 
   const showNotice = useCallback((msg: string) => {
     setStatusNotice(msg);
@@ -230,9 +455,12 @@ export default function App() {
       setFocusedSeatId(seat.id);
       setSeatDrawerOpen(false);
       setFinderDrawerOpen(false);
+      setDroneShowEnabled(true);
       setCameraMode('seat-view');
+      // Always start 1204(1) audio fresh from the beginning when entering Seat View while booking
+      void startSeatViewAudio(true);
     },
-    [seatHashMap]
+    [seatHashMap, startSeatViewAudio]
   );
 
   const handleEnterDefaultSeatView = () => {
@@ -353,6 +581,7 @@ export default function App() {
         recommendedSeatIds={recommendedSeatIds}
         focusedSeatId={focusedSeatId}
         lightingPreset={lightingPreset}
+        droneShowEnabled={droneShowEnabled}
         onSelectStand={handleSelectStand}
         onToggleSeat={handleToggleSeat}
         onHoverStand={setHoveredStandId}
@@ -382,7 +611,11 @@ export default function App() {
             onClick={() => {
               setSeatDrawerOpen(false);
               setFinderDrawerOpen(false);
-              setCameraMode('overview');
+              if (cameraMode === 'arrival') {
+                handleEnterStadium('overview');
+              } else {
+                setCameraMode('overview');
+              }
             }}
             className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
               cameraMode === 'overview' && !seatDrawerOpen && !finderDrawerOpen
@@ -395,7 +628,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
-              if (cameraMode === 'arrival') setCameraMode('stand');
+              if (cameraMode === 'arrival') handleEnterStadium('stand');
               setFinderDrawerOpen(false);
               setSeatDrawerOpen((prev) => !prev);
             }}
@@ -408,7 +641,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
-              if (cameraMode === 'arrival') setCameraMode('overview');
+              if (cameraMode === 'arrival') handleEnterStadium('overview');
               setSeatDrawerOpen(false);
               setFinderDrawerOpen((prev) => !prev);
             }}
@@ -462,9 +695,10 @@ export default function App() {
           ) : (
             <button
               type="button"
+              data-enter-stadium={cameraMode === 'arrival' ? 'true' : undefined}
               onClick={() => {
                 if (cameraMode === 'arrival') {
-                  setCameraMode('overview');
+                  handleEnterStadium('overview');
                 } else if (cameraMode === 'seat-view') {
                   setCameraMode('stand');
                 } else {
@@ -582,7 +816,25 @@ export default function App() {
                   )}
                   <button
                     type="button"
-                    onClick={() => setCameraMode('overview')}
+                    data-anthem-toggle="true"
+                    onClick={toggleStadiumAudio}
+                    className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                      audioPlaying
+                        ? 'bg-amber-500/15 border-amber-500/60 text-amber-300'
+                        : 'bg-[#162236] border-slate-700 text-slate-200 hover:bg-[#1E2E48]'
+                    }`}
+                  >
+                    {audioPlaying ? (
+                      <Volume2 className="w-3.5 h-3.5" />
+                    ) : (
+                      <VolumeX className="w-3.5 h-3.5" />
+                    )}
+                    {audioPlaying ? 'Stadium Audio On' : 'Play Stadium Audio'}
+                  </button>
+                  <button
+                    type="button"
+                    data-enter-stadium="true"
+                    onClick={() => handleEnterStadium('overview')}
                     className="flex-1 sm:flex-initial px-4 py-2 text-xs font-semibold rounded-lg bg-amber-500 text-slate-950 hover:bg-amber-400 transition-colors whitespace-nowrap"
                   >
                     {user ? 'Enter 3D Stadium' : 'Enter as Guest'}
@@ -615,6 +867,24 @@ export default function App() {
               <div className="h-6 w-px bg-slate-800 hidden sm:block" />
 
               <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  data-anthem-toggle="true"
+                  onClick={toggleStadiumAudio}
+                  title={audioPlaying ? 'Mute stadium crowd anthem' : 'Play stadium crowd anthem'}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                    audioPlaying
+                      ? 'bg-amber-500/15 border-amber-500/60 text-amber-300'
+                      : 'bg-[#162236] border-slate-700/80 text-slate-200 hover:bg-[#1E2E48] hover:text-white'
+                  }`}
+                >
+                  {audioPlaying ? (
+                    <Volume2 className="w-3.5 h-3.5" />
+                  ) : (
+                    <VolumeX className="w-3.5 h-3.5" />
+                  )}
+                  {audioPlaying ? 'Sound On' : 'Play Sound'}
+                </button>
                 {!user && (
                   <button
                     type="button"
@@ -630,7 +900,8 @@ export default function App() {
                 )}
                 <button
                   type="button"
-                  onClick={() => setCameraMode('overview')}
+                  data-enter-stadium="true"
+                  onClick={() => handleEnterStadium('overview')}
                   className="px-4 py-2 text-xs font-semibold rounded-lg bg-amber-500 text-slate-950 hover:bg-amber-400 transition-colors whitespace-nowrap"
                 >
                   Enter 3D Stadium
@@ -862,6 +1133,42 @@ export default function App() {
                   Already Reserved
                 </span>
               )}
+              <button
+                type="button"
+                onClick={() => setDroneShowEnabled((prev) => !prev)}
+                title={
+                  droneShowEnabled
+                    ? 'Turn stadium floodlights back on'
+                    : 'Turn off floodlights & start T20 World Cup Drone & Fireworks Show'
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                  droneShowEnabled
+                    ? 'bg-sky-500/15 border-sky-400/60 text-sky-300'
+                    : 'bg-[#141F32] border-slate-700/70 text-slate-300 hover:text-white'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {droneShowEnabled ? 'Drone Show' : 'Match Lights'}
+              </button>
+              <button
+                type="button"
+                data-anthem-toggle="true"
+                onClick={toggleStadiumAudio}
+                title={audioPlaying ? 'Mute Stadium Audio' : 'Play Stadium Audio'}
+                aria-label={audioPlaying ? 'Mute stadium audio' : 'Play stadium audio'}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                  audioPlaying
+                    ? 'bg-amber-500/15 border-amber-500/60 text-amber-300'
+                    : 'bg-[#141F32] border-slate-700/70 text-slate-300 hover:text-white'
+                }`}
+              >
+                {audioPlaying ? (
+                  <Volume2 className="w-3.5 h-3.5" />
+                ) : (
+                  <VolumeX className="w-3.5 h-3.5" />
+                )}
+                {audioPlaying ? 'Sound On' : 'Sound Off'}
+              </button>
             </div>
           </div>
 
@@ -990,6 +1297,28 @@ export default function App() {
                   </button>
                 </div>
               </div>
+
+              <div className="h-6 w-px bg-slate-800 shrink-0" />
+
+              {/* Group 4: Stadium Audio Toggle */}
+              <button
+                type="button"
+                data-anthem-toggle="true"
+                onClick={toggleStadiumAudio}
+                title={audioPlaying ? 'Mute stadium audio' : 'Play stadium audio'}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                  audioPlaying
+                    ? 'bg-amber-500/15 border-amber-500/60 text-amber-300'
+                    : 'bg-[#141F32] border-slate-700/80 text-slate-300 hover:text-white'
+                }`}
+              >
+                {audioPlaying ? (
+                  <Volume2 className="w-3.5 h-3.5" />
+                ) : (
+                  <VolumeX className="w-3.5 h-3.5" />
+                )}
+                {audioPlaying ? 'Sound On' : 'Sound Off'}
+              </button>
 
               {/* Mobile-Only Quick Access */}
               <div className="flex md:hidden items-center gap-1.5 pl-2 border-l border-slate-800 shrink-0">
@@ -1126,7 +1455,7 @@ export default function App() {
         onContinueAsGuest={() => {
           setAuthModalOpen(false);
           setPendingPostAuthAction(null);
-          if (cameraMode === 'arrival') setCameraMode('overview');
+          if (cameraMode === 'arrival') handleEnterStadium('overview');
           showNotice('Browsing in Guest Mode · Sign in anytime to book tickets.');
         }}
         onAuthSuccess={(signedInUser) => {
@@ -1137,7 +1466,7 @@ export default function App() {
           } else if (pendingPostAuthAction === 'wallet') {
             setModalMode('wallet');
           } else if (cameraMode === 'arrival') {
-            setCameraMode('overview');
+            handleEnterStadium('overview');
           }
           setPendingPostAuthAction(null);
         }}
