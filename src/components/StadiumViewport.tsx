@@ -247,11 +247,12 @@ export default function StadiumViewport({
     controls.maxDistance = 460;
     controls.target.set(0, 8, 0);
 
-    let isTransitioning = true;
-    let arrivalAngle = 0.72;
+    let isTransitioning = false;
     let seatYawOffset = 0;
     let seatPitchOffset = 0;
-    let isDraggingSeatLook = false;
+    let playerYawOffset = 0;
+    let playerPitchOffset = 0;
+    let isDraggingFirstPerson = false;
     let dragStartX = 0;
     let dragStartY = 0;
     let pointerDownX = 0;
@@ -430,6 +431,7 @@ export default function StadiumViewport({
           s.standId === currStand ||
           currMode === 'overview' ||
           currMode === 'arrival' ||
+          currMode === 'player-pov' ||
           currMode === 'seat-view';
 
         if (hoveredSeatInstance === i && s.status !== 'booked') {
@@ -471,7 +473,7 @@ export default function StadiumViewport({
       });
 
       const beaconTargetId = currFocused ?? currSelected[currSelected.length - 1] ?? null;
-      if (beaconTargetId && currMode !== 'seat-view') {
+      if (beaconTargetId && currMode !== 'seat-view' && currMode !== 'player-pov' && currMode !== 'arrival') {
         const seatObj = currSeats.find((s) => s.id === beaconTargetId);
         if (seatObj) {
           stadium.selectedBeacon.position.set(
@@ -540,9 +542,29 @@ export default function StadiumViewport({
           }
           isTransitioning = true;
         }
-      } else if (mode === 'arrival') {
+      } else if (mode === 'player-pov') {
+        // Player Walkout POV: start right inside the West Player Tunnel opening and stride smoothly onto the green outfield!
         controls.enabled = false;
-        desiredFov = 48;
+        playerYawOffset = 0;
+        playerPitchOffset = 0.09; // Slight heroic upward gaze to take in pitch + towering Motera stands + floodlights
+        // Start immediately at the tunnel mouth if arriving from the Home Screen image so it feels like walking straight out of the photo
+        if (camera.position.y > 40 || camera.position.distanceToSquared(_desiredPos.set(-80, 2.0, 0)) > 4500) {
+          camera.position.set(-79, 2.05, 0);
+          controls.target.set(10, 7.5, 0);
+        }
+        // Settle right near the midfield/outfield edge facing the 22-yard wicket, batters & entire 360-degree stadium
+        targetCamPos.set(-24, 1.85, 5.5);
+        targetLookAt.set(18, 9.5, 0);
+        desiredFov = 62;
+        isTransitioning = true;
+      } else if (mode === 'arrival') {
+        // Keep the 3D scene quietly parked at the player tunnel mouth behind the Home Screen (zero automatic moving!)
+        controls.enabled = false;
+        camera.position.set(-79, 2.05, 0);
+        controls.target.set(12, 7.5, 0);
+        targetCamPos.set(-79, 2.05, 0);
+        targetLookAt.set(12, 7.5, 0);
+        desiredFov = 58;
         isTransitioning = false;
       }
     };
@@ -589,8 +611,9 @@ export default function StadiumViewport({
     const handlePointerDown = (ev: PointerEvent) => {
       pointerDownX = ev.clientX;
       pointerDownY = ev.clientY;
-      if (stateRef.current.cameraMode === 'seat-view') {
-        isDraggingSeatLook = true;
+      const mode = stateRef.current.cameraMode;
+      if (mode === 'seat-view' || mode === 'player-pov') {
+        isDraggingFirstPerson = true;
         dragStartX = ev.clientX;
         dragStartY = ev.clientY;
         renderer.domElement.style.cursor = 'grabbing';
@@ -598,14 +621,21 @@ export default function StadiumViewport({
     };
 
     const handlePointerMove = (ev: PointerEvent) => {
-      if (stateRef.current.cameraMode === 'seat-view') {
-        if (isDraggingSeatLook) {
+      const mode = stateRef.current.cameraMode;
+      if (mode === 'seat-view' || mode === 'player-pov') {
+        if (isDraggingFirstPerson) {
           const dx = ev.clientX - dragStartX;
           const dy = ev.clientY - dragStartY;
           dragStartX = ev.clientX;
           dragStartY = ev.clientY;
-          seatYawOffset = THREE.MathUtils.clamp(seatYawOffset - dx * 0.0044, -1.55, 1.55);
-          seatPitchOffset = THREE.MathUtils.clamp(seatPitchOffset - dy * 0.0034, -0.55, 0.92);
+          if (mode === 'seat-view') {
+            seatYawOffset = THREE.MathUtils.clamp(seatYawOffset - dx * 0.0044, -1.55, 1.55);
+            seatPitchOffset = THREE.MathUtils.clamp(seatPitchOffset - dy * 0.0034, -0.55, 0.92);
+          } else {
+            // Full 360-degree unrestricted yaw & high upward sky/roof gaze from Player POV on the pitch!
+            playerYawOffset -= dx * 0.0048;
+            playerPitchOffset = THREE.MathUtils.clamp(playerPitchOffset - dy * 0.0036, -0.22, 0.88);
+          }
         } else {
           renderer.domElement.style.cursor = 'grab';
         }
@@ -619,7 +649,6 @@ export default function StadiumViewport({
       updatePointer(ev);
       raycaster.setFromCamera(pointerNdc, camera);
 
-      const mode = stateRef.current.cameraMode;
       if (mode === 'overview') {
         const hits = raycaster.intersectObjects(stadium.standHitMeshes, false);
         const newStandId = hits.length > 0 ? (hits[0].object.userData.standId as string) : null;
@@ -651,8 +680,9 @@ export default function StadiumViewport({
     };
 
     const handlePointerUp = (ev: PointerEvent) => {
-      if (stateRef.current.cameraMode === 'seat-view') {
-        isDraggingSeatLook = false;
+      const mode = stateRef.current.cameraMode;
+      if (mode === 'seat-view' || mode === 'player-pov') {
+        isDraggingFirstPerson = false;
         renderer.domElement.style.cursor = 'grab';
         return;
       }
@@ -664,7 +694,6 @@ export default function StadiumViewport({
       updatePointer(ev);
       raycaster.setFromCamera(pointerNdc, camera);
 
-      const mode = stateRef.current.cameraMode;
       if (mode === 'overview') {
         const hits = raycaster.intersectObjects(stadium.standHitMeshes, false);
         if (hits.length > 0) {
@@ -893,14 +922,24 @@ export default function StadiumViewport({
       }
 
       if (mode === 'arrival') {
-        arrivalAngle += dt * 0.13;
-        const radius = 172 + Math.sin(elapsed * 0.35) * 14;
-        const camY = 92 + Math.cos(elapsed * 0.4) * 12;
-        _desiredPos.set(Math.cos(arrivalAngle) * radius, camY, Math.sin(arrivalAngle) * radius);
-        camera.position.x = THREE.MathUtils.damp(camera.position.x, _desiredPos.x, 3.2, dt);
-        camera.position.y = THREE.MathUtils.damp(camera.position.y, _desiredPos.y, 3.2, dt);
-        camera.position.z = THREE.MathUtils.damp(camera.position.z, _desiredPos.z, 3.2, dt);
-        camera.lookAt(0, 6, 0);
+        // Static tunnel-threshold framing behind Home Screen — zero automatic camera motion
+        camera.lookAt(controls.target);
+      } else if (mode === 'player-pov') {
+        // Smooth one-time player walkout stride from tunnel mouth onto the outfield, then hold steady for 360° manual look
+        camera.position.x = THREE.MathUtils.damp(camera.position.x, targetCamPos.x, 1.85, dt);
+        camera.position.y = THREE.MathUtils.damp(camera.position.y, targetCamPos.y, 2.2, dt);
+        camera.position.z = THREE.MathUtils.damp(camera.position.z, targetCamPos.z, 1.85, dt);
+
+        _seatLookDir.subVectors(targetLookAt, targetCamPos).normalize();
+        _seatLookDir.applyAxisAngle(_upVec, playerYawOffset);
+        _seatRight.crossVectors(_seatLookDir, _upVec).normalize();
+        _seatLookDir.applyAxisAngle(_seatRight, playerPitchOffset);
+
+        _desiredTarget.copy(camera.position).addScaledVector(_seatLookDir, 60);
+        controls.target.x = THREE.MathUtils.damp(controls.target.x, _desiredTarget.x, 7.5, dt);
+        controls.target.y = THREE.MathUtils.damp(controls.target.y, _desiredTarget.y, 7.5, dt);
+        controls.target.z = THREE.MathUtils.damp(controls.target.z, _desiredTarget.z, 7.5, dt);
+        camera.lookAt(controls.target);
       } else if (mode === 'seat-view') {
         camera.position.x = THREE.MathUtils.damp(camera.position.x, targetCamPos.x, 5.8, dt);
         camera.position.y = THREE.MathUtils.damp(camera.position.y, targetCamPos.y, 5.8, dt);

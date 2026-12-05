@@ -1,4 +1,4 @@
-export type CameraMode = 'arrival' | 'overview' | 'stand' | 'seat-view';
+export type CameraMode = 'arrival' | 'player-pov' | 'overview' | 'stand' | 'seat-view';
 
 export type LightingPreset = 'floodlights' | 'twilight' | 'daylight';
 

@@ -8,14 +8,15 @@ import {
   Compass,
   Eye,
   Grid2x2,
+  Home,
   Lock,
-  Minus,
   Moon,
   SlidersHorizontal,
   Sparkles,
   Sun,
   Sunset,
   Ticket,
+  UserRound,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -23,15 +24,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import AuthModal from './components/AuthModal';
 import BookingModal from './components/BookingModal';
 import SeatFinderDrawer from './components/SeatFinderDrawer';
+import StadiumHomeScreen from './components/StadiumHomeScreen';
 import StadiumViewport from './components/StadiumViewport';
 import StandSeatDrawer from './components/StandSeatDrawer';
 import {
   CRICKET_MATCHES,
   STADIUM_STANDS,
   STAND_MAP,
-  VENUE_CAPACITY,
-  VENUE_LOCATION,
-  VENUE_NAME,
   generateStadiumSeats,
 } from './data/stadiumData';
 import {
@@ -102,9 +101,11 @@ export default function App() {
     return map;
   }, [seats]);
 
-  // Camera & View states
+  // Camera, Home Screen entry & Lighting states
   const [cameraMode, setCameraMode] = useState<CameraMode>('arrival');
-  const [arrivalExpanded, setArrivalExpanded] = useState(false);
+  const [homeOverlayVisible, setHomeOverlayVisible] = useState(true);
+  const [homeExiting, setHomeExiting] = useState(false);
+  const homeExitTimerRef = useRef<number | null>(null);
   const [lightingPreset, setLightingPreset] = useState<LightingPreset>(
     CRICKET_MATCHES[0].defaultLighting
   );
@@ -128,23 +129,23 @@ export default function App() {
   const [droneShowEnabled, setDroneShowEnabled] = useState(true);
 
   // Dual Stadium Audio System:
-  // 1) Arrival MP3 (/assets/aistudio/1204_de183188.MP3) plays before user taps "Enter 3D Stadium"
+  // 1) Entry MP3 (/assets/aistudio/1204_de183188.MP3 — 1204) plays while entering the stadium (tunnel -> Player POV -> Whole Stadium)
   // 2) Seat View MP3 (/assets/aistudio/1204_1__e11e1dbb.MP3 — 1204(1)) plays whenever user taps "Seat View" while booking
-  const arrivalAudioRef = useRef<HTMLAudioElement | null>(null);
+  const entryAudioRef = useRef<HTMLAudioElement | null>(null);
   const seatViewAudioRef = useRef<HTMLAudioElement | null>(null);
-  const arrivalFadeTimerRef = useRef<number | null>(null);
+  const entryFadeTimerRef = useRef<number | null>(null);
   const seatViewFadeTimerRef = useRef<number | null>(null);
-  const arrivalMutedRef = useRef(false);
+  const entryMutedRef = useRef(false);
   const cameraModeRef = useRef<CameraMode>(cameraMode);
   cameraModeRef.current = cameraMode;
 
   const [audioPlaying, setAudioPlaying] = useState(false);
   const [audioMuted, setAudioMuted] = useState(false);
 
-  const stopArrivalFade = useCallback(() => {
-    if (arrivalFadeTimerRef.current !== null) {
-      window.clearInterval(arrivalFadeTimerRef.current);
-      arrivalFadeTimerRef.current = null;
+  const stopEntryFade = useCallback(() => {
+    if (entryFadeTimerRef.current !== null) {
+      window.clearInterval(entryFadeTimerRef.current);
+      entryFadeTimerRef.current = null;
     }
   }, []);
 
@@ -154,25 +155,6 @@ export default function App() {
       seatViewFadeTimerRef.current = null;
     }
   }, []);
-
-  const fadeOutArrivalAudio = useCallback(() => {
-    const audio = arrivalAudioRef.current;
-    if (!audio || audio.paused) return;
-    stopArrivalFade();
-    arrivalFadeTimerRef.current = window.setInterval(() => {
-      if (!arrivalAudioRef.current) {
-        stopArrivalFade();
-        return;
-      }
-      const nextVol = Math.max(0, arrivalAudioRef.current.volume - 0.12);
-      arrivalAudioRef.current.volume = nextVol;
-      if (nextVol <= 0.01) {
-        arrivalAudioRef.current.pause();
-        arrivalAudioRef.current.volume = 0.85;
-        stopArrivalFade();
-      }
-    }, 50);
-  }, [stopArrivalFade]);
 
   const fadeOutSeatViewAudio = useCallback(() => {
     const audio = seatViewAudioRef.current;
@@ -194,33 +176,39 @@ export default function App() {
     }, 50);
   }, [stopSeatViewFade]);
 
-  const startArrivalAudio = useCallback(async () => {
-    const audio = arrivalAudioRef.current;
-    if (!audio) return false;
-    stopArrivalFade();
-    stopSeatViewFade();
-    seatViewAudioRef.current?.pause();
-    audio.volume = 0.85;
-    audio.muted = false;
-    try {
-      await audio.play();
-      setAudioPlaying(true);
-      setAudioMuted(false);
-      arrivalMutedRef.current = false;
-      return true;
-    } catch {
-      setAudioPlaying(false);
-      return false;
-    }
-  }, [stopArrivalFade, stopSeatViewFade]);
+  const startEntryAudio = useCallback(
+    async (restartFromBeginning = false) => {
+      const audio = entryAudioRef.current;
+      if (!audio) return false;
+      stopEntryFade();
+      stopSeatViewFade();
+      seatViewAudioRef.current?.pause();
+      if (restartFromBeginning) {
+        audio.currentTime = 0;
+      }
+      audio.volume = 0.85;
+      audio.muted = false;
+      try {
+        await audio.play();
+        setAudioPlaying(true);
+        setAudioMuted(false);
+        entryMutedRef.current = false;
+        return true;
+      } catch {
+        setAudioPlaying(false);
+        return false;
+      }
+    },
+    [stopEntryFade, stopSeatViewFade]
+  );
 
   const startSeatViewAudio = useCallback(
     async (restartFromBeginning = true) => {
       const audio = seatViewAudioRef.current;
       if (!audio) return false;
-      stopArrivalFade();
+      stopEntryFade();
       stopSeatViewFade();
-      arrivalAudioRef.current?.pause();
+      entryAudioRef.current?.pause();
       if (restartFromBeginning) {
         audio.currentTime = 0;
       }
@@ -236,42 +224,42 @@ export default function App() {
         return false;
       }
     },
-    [stopArrivalFade, stopSeatViewFade]
+    [stopEntryFade, stopSeatViewFade]
   );
 
   const toggleStadiumAudio = useCallback(() => {
-    const isArrival = cameraModeRef.current === 'arrival';
-    const activeAudio = isArrival ? arrivalAudioRef.current : seatViewAudioRef.current;
+    const isSeatView = cameraModeRef.current === 'seat-view';
+    const activeAudio = isSeatView ? seatViewAudioRef.current : entryAudioRef.current;
     if (!activeAudio) return;
 
     if (!activeAudio.paused && !audioMuted) {
-      stopArrivalFade();
+      stopEntryFade();
       stopSeatViewFade();
-      arrivalAudioRef.current?.pause();
+      entryAudioRef.current?.pause();
       seatViewAudioRef.current?.pause();
-      if (isArrival) {
-        arrivalMutedRef.current = true;
+      if (!isSeatView) {
+        entryMutedRef.current = true;
       }
       setAudioPlaying(false);
       setAudioMuted(true);
     } else {
       setAudioMuted(false);
-      if (isArrival) {
-        arrivalMutedRef.current = false;
-        void startArrivalAudio();
-      } else {
+      if (isSeatView) {
         void startSeatViewAudio(false);
+      } else {
+        entryMutedRef.current = false;
+        void startEntryAudio(false);
       }
     }
-  }, [audioMuted, startArrivalAudio, startSeatViewAudio, stopArrivalFade, stopSeatViewFade]);
+  }, [audioMuted, startEntryAudio, startSeatViewAudio, stopEntryFade, stopSeatViewFade]);
 
-  // Initialize both MP3 tracks once on mount & attempt arrival autoplay before user taps Enter 3D Stadium
+  // Initialize both MP3 tracks once on mount
   useEffect(() => {
-    const arrivalAudio = new Audio('/assets/aistudio/1204_de183188.MP3');
-    arrivalAudio.loop = true;
-    arrivalAudio.preload = 'auto';
-    arrivalAudio.volume = 0.85;
-    arrivalAudioRef.current = arrivalAudio;
+    const entryAudio = new Audio('/assets/aistudio/1204_de183188.MP3');
+    entryAudio.loop = true;
+    entryAudio.preload = 'auto';
+    entryAudio.volume = 0.85;
+    entryAudioRef.current = entryAudio;
 
     const seatViewAudio = new Audio('/assets/aistudio/1204_1__e11e1dbb.MP3');
     seatViewAudio.loop = true;
@@ -280,56 +268,34 @@ export default function App() {
     seatViewAudioRef.current = seatViewAudio;
 
     const syncPlayingState = () => {
-      const playing = !arrivalAudio.paused || !seatViewAudio.paused;
+      const playing = !entryAudio.paused || !seatViewAudio.paused;
       setAudioPlaying(playing);
     };
 
-    arrivalAudio.addEventListener('play', syncPlayingState);
-    arrivalAudio.addEventListener('pause', syncPlayingState);
+    entryAudio.addEventListener('play', syncPlayingState);
+    entryAudio.addEventListener('pause', syncPlayingState);
     seatViewAudio.addEventListener('play', syncPlayingState);
     seatViewAudio.addEventListener('pause', syncPlayingState);
 
-    void startArrivalAudio();
-
     return () => {
-      stopArrivalFade();
+      stopEntryFade();
       stopSeatViewFade();
-      arrivalAudio.removeEventListener('play', syncPlayingState);
-      arrivalAudio.removeEventListener('pause', syncPlayingState);
+      if (homeExitTimerRef.current !== null) {
+        window.clearTimeout(homeExitTimerRef.current);
+        homeExitTimerRef.current = null;
+      }
+      entryAudio.removeEventListener('play', syncPlayingState);
+      entryAudio.removeEventListener('pause', syncPlayingState);
       seatViewAudio.removeEventListener('play', syncPlayingState);
       seatViewAudio.removeEventListener('pause', syncPlayingState);
-      arrivalAudio.pause();
+      entryAudio.pause();
       seatViewAudio.pause();
-      arrivalAudio.src = '';
+      entryAudio.src = '';
       seatViewAudio.src = '';
-      arrivalAudioRef.current = null;
+      entryAudioRef.current = null;
       seatViewAudioRef.current = null;
     };
-  }, [startArrivalAudio, stopArrivalFade, stopSeatViewFade]);
-
-  // If browser blocked autoplay on arrival screen, start arrival MP3 on the first user gesture before entering
-  useEffect(() => {
-    if (cameraMode !== 'arrival' || audioPlaying || audioMuted) return;
-
-    const unlockOnGesture = (ev: Event) => {
-      if (arrivalMutedRef.current) return;
-      const target = ev.target as HTMLElement | null;
-      if (
-        target?.closest('[data-enter-stadium="true"]') ||
-        target?.closest('[data-anthem-toggle="true"]')
-      ) {
-        return;
-      }
-      void startArrivalAudio();
-    };
-
-    window.addEventListener('pointerdown', unlockOnGesture, { capture: true, once: true });
-    window.addEventListener('keydown', unlockOnGesture, { capture: true, once: true });
-    return () => {
-      window.removeEventListener('pointerdown', unlockOnGesture, { capture: true });
-      window.removeEventListener('keydown', unlockOnGesture, { capture: true });
-    };
-  }, [cameraMode, audioPlaying, audioMuted, startArrivalAudio]);
+  }, [stopEntryFade, stopSeatViewFade]);
 
   // Smoothly fade out Seat View audio (1204(1)) whenever exiting Seat View
   useEffect(() => {
@@ -339,12 +305,40 @@ export default function App() {
   }, [cameraMode, fadeOutSeatViewAudio]);
 
   const handleEnterStadium = useCallback(
-    (targetMode: CameraMode = 'overview') => {
+    (targetMode: 'player-pov' | 'overview' | 'stand' = 'player-pov') => {
+      if (homeExitTimerRef.current !== null) {
+        window.clearTimeout(homeExitTimerRef.current);
+        homeExitTimerRef.current = null;
+      }
       setCameraMode(targetMode);
-      fadeOutArrivalAudio();
+      if (homeOverlayVisible) {
+        setHomeExiting(true);
+        homeExitTimerRef.current = window.setTimeout(() => {
+          setHomeOverlayVisible(false);
+          setHomeExiting(false);
+          homeExitTimerRef.current = null;
+        }, 680);
+      }
+      // Play 1204 audio while entering the stadium (unless explicitly muted by user)
+      if (!entryMutedRef.current) {
+        void startEntryAudio(false);
+      }
     },
-    [fadeOutArrivalAudio]
+    [homeOverlayVisible, startEntryAudio]
   );
+
+  const handleReturnHome = useCallback(() => {
+    if (homeExitTimerRef.current !== null) {
+      window.clearTimeout(homeExitTimerRef.current);
+      homeExitTimerRef.current = null;
+    }
+    setSeatDrawerOpen(false);
+    setFinderDrawerOpen(false);
+    setCameraMode('arrival');
+    setHomeOverlayVisible(true);
+    setHomeExiting(false);
+    fadeOutSeatViewAudio();
+  }, [fadeOutSeatViewAudio]);
 
   const showNotice = useCallback((msg: string) => {
     setStatusNotice(msg);
@@ -387,15 +381,19 @@ export default function App() {
     return () => unsub();
   }, [authReady, user, showNotice]);
 
-  // Keyboard shortcuts: 'H' toggles bottom dock, 'Esc' exits Seat View
+  // Keyboard shortcuts: 'H' toggles bottom dock, 'Esc' exits Seat View or Player POV
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.key === 'h' || e.key === 'H') {
         setDockExpanded((prev) => !prev);
-      } else if (e.key === 'Escape' && cameraMode === 'seat-view') {
-        setCameraMode('stand');
+      } else if (e.key === 'Escape') {
+        if (cameraMode === 'seat-view') {
+          setCameraMode('stand');
+        } else if (cameraMode === 'player-pov') {
+          setCameraMode('overview');
+        }
       }
     };
     window.addEventListener('keydown', onKey);
@@ -591,14 +589,10 @@ export default function App() {
 
       {/* TOP BAR CONTRACT: 1 ROW, 3 ZONES SEPARATED BY GAP-8 */}
       <header className="fixed top-0 left-0 right-0 z-40 h-14 px-6 bg-[#0B111B]/95 border-b border-slate-800/90 flex items-center justify-between gap-8">
-        {/* Zone 1: Single Wordmark */}
+        {/* Zone 1: Single Wordmark (returns to Home Entry) */}
         <button
           type="button"
-          onClick={() => {
-            setSeatDrawerOpen(false);
-            setFinderDrawerOpen(false);
-            setCameraMode('overview');
-          }}
+          onClick={handleReturnHome}
           className="font-display text-lg font-bold tracking-tight text-slate-50 hover:text-amber-400 transition-colors whitespace-nowrap shrink-0"
         >
           CricPass
@@ -698,7 +692,9 @@ export default function App() {
               data-enter-stadium={cameraMode === 'arrival' ? 'true' : undefined}
               onClick={() => {
                 if (cameraMode === 'arrival') {
-                  handleEnterStadium('overview');
+                  handleEnterStadium('player-pov');
+                } else if (cameraMode === 'player-pov') {
+                  setCameraMode('overview');
                 } else if (cameraMode === 'seat-view') {
                   setCameraMode('stand');
                 } else {
@@ -709,173 +705,105 @@ export default function App() {
               className="px-4 py-2 text-xs font-semibold rounded-lg bg-amber-500 text-slate-950 hover:bg-amber-400 transition-colors whitespace-nowrap shrink-0"
             >
               {cameraMode === 'arrival'
-                ? 'Enter 3D Stadium'
-                : cameraMode === 'seat-view'
-                  ? 'Exit Seat View'
-                  : 'Find Best Seats'}
+                ? 'Enter Stadium'
+                : cameraMode === 'player-pov'
+                  ? 'Select Seats'
+                  : cameraMode === 'seat-view'
+                    ? 'Exit Seat View'
+                    : 'Find Best Seats'}
             </button>
           )}
         </div>
       </header>
 
-      {/* MINIMIZABLE COMPACT MATCHDAY ARRIVAL LAUNCHER (Bottom-Center, Never Clips Header or Blocks Stadium) */}
-      {cameraMode === 'arrival' && (
-        <div className="fixed inset-x-0 bottom-5 z-30 flex flex-col items-center gap-2.5 px-4 pointer-events-none">
-          {arrivalExpanded ? (
-            <section
-              aria-label="Matchday Preview & Entry"
-              className="pointer-events-auto w-full max-w-xl max-h-[calc(100vh-5.5rem)] overflow-y-auto stadium-scroll bg-[#0D1524]/95 border border-slate-700/80 rounded-xl p-5 shadow-2xl space-y-4"
-            >
-              {/* Header + Minimize Button */}
-              <div className="flex items-start justify-between gap-4">
-                <div className="space-y-1">
-                  <div className="text-xs text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                    <span className="text-amber-400 font-medium">{VENUE_NAME}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{VENUE_LOCATION}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono-tabular">{VENUE_CAPACITY}</span>
-                  </div>
-                  <h1 className="font-display text-xl font-bold text-slate-50 leading-snug">
-                    Preview your exact matchday sightline
-                  </h1>
-                </div>
+      {/* FULL-BLEED PLAYER WALKOUT TUNNEL HOME SCREEN */}
+      <StadiumHomeScreen
+        visible={homeOverlayVisible}
+        exiting={homeExiting}
+        matches={CRICKET_MATCHES}
+        currentMatch={currentMatch}
+        user={user}
+        audioPlaying={audioPlaying}
+        onSelectMatch={handleSwitchMatch}
+        onEnterPlayerPov={() => handleEnterStadium('player-pov')}
+        onEnterWholeStadium={() => handleEnterStadium('overview')}
+        onOpenSignIn={() => {
+          setPendingPostAuthAction(null);
+          setAuthModalReason('account');
+          setAuthModalOpen(true);
+        }}
+        onToggleAudio={toggleStadiumAudio}
+      />
 
+      {/* PLAYER POV INSIDE THE STADIUM HUD */}
+      {cameraMode === 'player-pov' && (
+        <>
+          <div className="fixed top-[68px] left-5 z-20 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleReturnHome}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-[#0E1624]/95 border border-slate-700/80 text-slate-200 hover:text-white hover:bg-slate-800 shadow-xl transition-colors whitespace-nowrap"
+            >
+              <Home className="w-3.5 h-3.5" />
+              Home
+            </button>
+            <button
+              type="button"
+              onClick={() => setCameraMode('overview')}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-slate-100 text-slate-950 hover:bg-white shadow-xl transition-colors whitespace-nowrap"
+            >
+              <Compass className="w-3.5 h-3.5" />
+              Whole Stadium
+            </button>
+          </div>
+
+          <div className="fixed inset-x-0 bottom-5 z-30 flex flex-col items-center gap-2 px-4 pointer-events-none">
+            <div className="pointer-events-auto max-w-full bg-[#0E1624]/95 border border-slate-700/80 rounded-xl px-4 py-2.5 shadow-2xl flex flex-wrap items-center justify-center gap-x-3.5 gap-y-2">
+              <div className="flex items-center gap-2 text-xs">
+                <UserRound className="w-4 h-4 text-amber-400 shrink-0" />
+                <span className="font-semibold text-slate-50 whitespace-nowrap">
+                  Player Walkout POV
+                </span>
+                <span className="text-slate-500 hidden sm:inline" aria-hidden="true">
+                  ·
+                </span>
+                <span className="text-slate-300 whitespace-nowrap hidden sm:inline">
+                  {currentMatch.shortTitle} · Motera Outfield
+                </span>
+              </div>
+
+              <div className="h-5 w-px bg-slate-800 hidden md:block" />
+
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setArrivalExpanded(false)}
-                  aria-label="Minimize matchday panel"
-                  title="Minimize"
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-slate-800/90 text-slate-300 hover:text-white hover:bg-slate-700 transition-colors shrink-0 whitespace-nowrap"
+                  onClick={() => setCameraMode('overview')}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold rounded-lg bg-amber-500 text-slate-950 hover:bg-amber-400 transition-colors whitespace-nowrap"
                 >
-                  <Minus className="w-3.5 h-3.5" />
-                  Minimize
+                  <Compass className="w-3.5 h-3.5" />
+                  Whole Stadium &amp; Select Seats
                 </button>
-              </div>
-
-              {/* Compact Fixture Selector */}
-              <div className="space-y-1.5">
-                <div className="text-xs font-medium text-slate-400">Select Upcoming Fixture</div>
-                <div className="grid grid-cols-1 gap-1.5">
-                  {CRICKET_MATCHES.map((m) => {
-                    const active = m.id === currentMatch.id;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => handleSwitchMatch(m.id)}
-                        className={`flex items-center justify-between gap-3 px-3.5 py-2 rounded-lg border text-left transition-colors ${
-                          active
-                            ? 'bg-[#17253B] border-amber-500/80 text-slate-50'
-                            : 'bg-[#101929] border-slate-800 text-slate-300 hover:border-slate-700'
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold truncate">{m.title}</div>
-                          <div className="text-[11px] text-slate-400">
-                            {m.dateLabel} · {m.startTime}
-                          </div>
-                        </div>
-                        <span className="text-[11px] font-mono-tabular text-amber-400 shrink-0">
-                          {m.format}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Account Status & Entry Actions */}
-              <div className="pt-2 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3">
-                <div className="text-xs text-slate-400">
-                  {user ? (
-                    <span>
-                      Signed in as{' '}
-                      <strong className="text-slate-200 font-medium">
-                        {user.displayName || user.email}
-                      </strong>
-                    </span>
-                  ) : (
-                    <span>Guest Mode can explore &amp; preview · Sign in to book tickets</span>
-                  )}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-                  {!user && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPendingPostAuthAction(null);
-                        setAuthModalReason('account');
-                        setAuthModalOpen(true);
-                      }}
-                      className="flex-1 sm:flex-initial px-3.5 py-2 text-xs font-medium rounded-lg bg-[#162236] border border-slate-700 text-slate-100 hover:bg-[#1E2E48] transition-colors whitespace-nowrap"
-                    >
-                      Sign In with Google
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    data-anthem-toggle="true"
-                    onClick={toggleStadiumAudio}
-                    className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
-                      audioPlaying
-                        ? 'bg-amber-500/15 border-amber-500/60 text-amber-300'
-                        : 'bg-[#162236] border-slate-700 text-slate-200 hover:bg-[#1E2E48]'
-                    }`}
-                  >
-                    {audioPlaying ? (
-                      <Volume2 className="w-3.5 h-3.5" />
-                    ) : (
-                      <VolumeX className="w-3.5 h-3.5" />
-                    )}
-                    {audioPlaying ? 'Stadium Audio On' : 'Play Stadium Audio'}
-                  </button>
-                  <button
-                    type="button"
-                    data-enter-stadium="true"
-                    onClick={() => handleEnterStadium('overview')}
-                    className="flex-1 sm:flex-initial px-4 py-2 text-xs font-semibold rounded-lg bg-amber-500 text-slate-950 hover:bg-amber-400 transition-colors whitespace-nowrap"
-                  >
-                    {user ? 'Enter 3D Stadium' : 'Enter as Guest'}
-                  </button>
-                </div>
-              </div>
-            </section>
-          ) : (
-            /* Compact Minimized Bottom Launcher Bar — Tap to Open Matchday Preview */
-            <div className="pointer-events-auto max-w-full bg-[#0D1524]/95 border border-slate-700/80 rounded-xl px-4 py-2.5 shadow-2xl flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
-              <button
-                type="button"
-                onClick={() => setArrivalExpanded(true)}
-                className="flex items-center gap-3 text-left group min-w-0"
-              >
-                <div className="min-w-0">
-                  <div className="text-[11px] text-amber-400 font-medium truncate">
-                    {VENUE_NAME} · {VENUE_LOCATION}
-                  </div>
-                  <div className="text-xs font-semibold text-slate-50 truncate">
-                    {currentMatch.shortTitle} · {currentMatch.dateLabel}
-                  </div>
-                </div>
-                <span className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md bg-slate-800 text-slate-200 group-hover:bg-slate-700 group-hover:text-white transition-colors whitespace-nowrap shrink-0">
-                  Fixtures
-                  <ChevronUp className="w-3.5 h-3.5" />
-                </span>
-              </button>
-
-              <div className="h-6 w-px bg-slate-800 hidden sm:block" />
-
-              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!activeStandId) setActiveStandId('NORTH-L');
+                    setCameraMode('stand');
+                    setSeatDrawerOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-[#141F32] border border-slate-700/70 text-slate-200 hover:text-white hover:bg-slate-800 transition-colors whitespace-nowrap"
+                >
+                  <Grid2x2 className="w-3.5 h-3.5" />
+                  Stand Map
+                </button>
                 <button
                   type="button"
                   data-anthem-toggle="true"
                   onClick={toggleStadiumAudio}
-                  title={audioPlaying ? 'Mute stadium crowd anthem' : 'Play stadium crowd anthem'}
-                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                  title={audioPlaying ? 'Mute stadium audio' : 'Play stadium audio'}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
                     audioPlaying
                       ? 'bg-amber-500/15 border-amber-500/60 text-amber-300'
-                      : 'bg-[#162236] border-slate-700/80 text-slate-200 hover:bg-[#1E2E48] hover:text-white'
+                      : 'bg-[#141F32] border-slate-700/70 text-slate-300 hover:text-white'
                   }`}
                 >
                   {audioPlaying ? (
@@ -883,39 +811,22 @@ export default function App() {
                   ) : (
                     <VolumeX className="w-3.5 h-3.5" />
                   )}
-                  {audioPlaying ? 'Sound On' : 'Play Sound'}
-                </button>
-                {!user && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPendingPostAuthAction(null);
-                      setAuthModalReason('account');
-                      setAuthModalOpen(true);
-                    }}
-                    className="px-3 py-2 text-xs font-medium rounded-lg bg-[#162236] border border-slate-700/80 text-slate-200 hover:bg-[#1E2E48] hover:text-white transition-colors whitespace-nowrap"
-                  >
-                    Sign In
-                  </button>
-                )}
-                <button
-                  type="button"
-                  data-enter-stadium="true"
-                  onClick={() => handleEnterStadium('overview')}
-                  className="px-4 py-2 text-xs font-semibold rounded-lg bg-amber-500 text-slate-950 hover:bg-amber-400 transition-colors whitespace-nowrap"
-                >
-                  Enter 3D Stadium
+                  {audioPlaying ? 'Sound On' : 'Sound Off'}
                 </button>
               </div>
             </div>
-          )}
-        </div>
+
+            <div className="pointer-events-none text-[11px] text-slate-300 bg-[#0B111B]/85 border border-slate-800/80 rounded-md px-3 py-1 whitespace-nowrap">
+              Drag to look 360° around the stadium · Tap Whole Stadium &amp; Select Seats to book
+            </div>
+          </div>
+        </>
       )}
 
       {/* TOP-LEFT CONTEXTUAL NAVIGATION ANCHOR (Clean Corner Placement) */}
       {cameraMode === 'overview' && !finderDrawerOpen && (
         <div className="fixed top-[68px] left-5 z-20 pointer-events-none max-w-[calc(100vw-2.5rem)] bg-[#0E1624]/92 border border-slate-700/75 rounded-lg px-3.5 py-2 shadow-lg text-xs text-slate-200 whitespace-nowrap truncate">
-          Tap any stand on the 3D bowl to inspect seats · Drag to orbit 360°
+          Tap any stand on the 3D bowl to pick seats · Drag anytime to rotate
         </div>
       )}
 
@@ -1191,6 +1102,18 @@ export default function App() {
                 <div className="flex items-center gap-1 p-1 bg-[#141F32] rounded-lg">
                   <button
                     type="button"
+                    onClick={() => {
+                      setSeatDrawerOpen(false);
+                      setFinderDrawerOpen(false);
+                      setCameraMode('player-pov');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md text-slate-300 hover:text-white transition-colors whitespace-nowrap"
+                  >
+                    <UserRound className="w-3.5 h-3.5" />
+                    Player POV
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setCameraMode('overview')}
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                       cameraMode === 'overview'
@@ -1199,7 +1122,7 @@ export default function App() {
                     }`}
                   >
                     <Compass className="w-3.5 h-3.5" />
-                    Aerial Bowl
+                    Whole Stadium
                   </button>
                   <button
                     type="button"
